@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,6 +29,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -124,7 +127,7 @@ fun MediaQualityBottomSheet(
                         CircularProgressIndicator()
                         Spacer(modifier = Modifier.height(16.dp))
                         Text(
-                            text = "Menganalisis tautan media…",
+                            text = "Mengekstrak format & kualitas…",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Spacer(modifier = Modifier.height(6.dp))
@@ -159,23 +162,39 @@ fun MediaQualityBottomSheet(
                                     tint = MaterialTheme.colorScheme.onErrorContainer
                                 )
                                 Text(
-                                    text = "Gagal Memproses Tautan",
+                                    text = "Ekstraksi Gagal",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onErrorContainer
                                 )
                             }
+
+                            Surface(
+                                color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text(
+                                    text = extractionResult.errorCode.title,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+
                             Text(
                                 text = extractionResult.message,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onErrorContainer
                             )
-                            Button(
-                                onClick = { onRetry(extractionResult.url) },
-                                modifier = Modifier.testTag("retry_extract_button")
-                            ) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = null)
-                                Spacer(Modifier.width(8.dp))
-                                Text("Coba Lagi")
+
+                            if (extractionResult.canRetry) {
+                                Button(
+                                    onClick = { onRetry(extractionResult.url) },
+                                    modifier = Modifier.testTag("retry_extract_button")
+                                ) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Coba Lagi")
+                                }
                             }
                         }
                     }
@@ -192,6 +211,7 @@ fun MediaQualityBottomSheet(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MediaExtractionSuccessBody(
     media: ExtractedMediaInfo,
@@ -201,6 +221,9 @@ private fun MediaExtractionSuccessBody(
 
     val filteredOptions = remember(media.options, selectedFilter) {
         if (selectedFilter == null) media.options else media.options.filter { it.mediaType == selectedFilter }
+    }
+    val formattedDuration = remember(media.durationSeconds) {
+        FormatUtils.formatDuration(media.durationSeconds)
     }
 
     // Header preview card
@@ -220,7 +243,7 @@ private fun MediaExtractionSuccessBody(
         ) {
             Box(
                 modifier = Modifier
-                    .size(72.dp)
+                    .size(76.dp)
                     .clip(RoundedCornerShape(14.dp))
                     .background(MaterialTheme.colorScheme.primaryContainer),
                 contentAlignment = Alignment.Center
@@ -246,15 +269,49 @@ private fun MediaExtractionSuccessBody(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                AssistChip(
-                    onClick = {},
-                    label = {
-                        Text(
-                            text = media.platformName,
-                            style = MaterialTheme.typography.labelSmall
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    AssistChip(
+                        onClick = {},
+                        label = {
+                            Text(
+                                text = media.platformName,
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    )
+                    if (formattedDuration != null) {
+                        AssistChip(
+                            onClick = {},
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Schedule,
+                                    contentDescription = "Durasi",
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = formattedDuration,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
                         )
                     }
-                )
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = if (media.isThumbnailOnly) "Thumbnail Saja" else media.extractionEngineLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
                 Text(
                     text = media.title,
                     style = MaterialTheme.typography.titleMedium,
@@ -312,7 +369,7 @@ private fun MediaExtractionSuccessBody(
                     label = { Text("Semua (${media.options.size})") }
                 )
             }
-            MediaType.entries.forEach { type ->
+            listOf(MediaType.VIDEO, MediaType.AUDIO, MediaType.IMAGE).forEach { type ->
                 val count = media.options.count { it.mediaType == type }
                 if (count > 0) {
                     item {
@@ -343,13 +400,14 @@ private fun MediaExtractionSuccessBody(
     } else {
         Spacer(modifier = Modifier.height(16.dp))
         Text(
-            text = "Tidak ada stream media langsung yang ditemukan pada URL ini.",
+            text = "FORMAT_NOT_FOUND: Tidak ada format video, audio, atau gambar yang tersedia pada tautan ini.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QualityOptionRow(
     option: MediaQualityOption,
@@ -403,10 +461,10 @@ private fun QualityOptionRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(modifier = Modifier.height(3.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Spacer(modifier = Modifier.height(4.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Surface(
                         color = accentColor.copy(alpha = 0.15f),
@@ -424,6 +482,20 @@ private fun QualityOptionRow(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (!option.videoQuality.isNullOrBlank()) {
+                        Text(
+                            text = option.videoQuality,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (!option.audioQuality.isNullOrBlank()) {
+                        Text(
+                            text = "• ${option.audioQuality}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
 

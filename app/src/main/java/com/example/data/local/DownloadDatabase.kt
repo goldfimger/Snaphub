@@ -11,6 +11,9 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.example.domain.model.DownloadEngineType
 import com.example.domain.model.MediaType
 import kotlinx.coroutines.flow.Flow
 
@@ -43,7 +46,18 @@ data class DownloadEntity(
     val displayPath: String? = null,
     val errorMessage: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
-    val completedAt: Long? = null
+    val completedAt: Long? = null,
+    val engineType: DownloadEngineType = DownloadEngineType.DIRECT_HTTP,
+    val formatId: String? = null,
+    val formatSelector: String? = null,
+    val audioStreamUrl: String? = null,
+    val videoCodec: String? = null,
+    val audioCodec: String? = null,
+    val requiresMerge: Boolean = false,
+    val requiresAudioExtraction: Boolean = false,
+    val targetAudioFormat: String? = null,
+    val requestHeadersJson: String? = null,
+    val retryCount: Int = 0
 ) {
     val progressFraction: Float
         get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
@@ -66,6 +80,13 @@ class SnaphubTypeConverters {
     @TypeConverter
     fun toDownloadStatus(value: String): DownloadStatus =
         runCatching { DownloadStatus.valueOf(value) }.getOrDefault(DownloadStatus.QUEUED)
+
+    @TypeConverter
+    fun fromDownloadEngineType(value: DownloadEngineType): String = value.name
+
+    @TypeConverter
+    fun toDownloadEngineType(value: String): DownloadEngineType =
+        runCatching { DownloadEngineType.valueOf(value) }.getOrDefault(DownloadEngineType.DIRECT_HTTP)
 }
 
 @Dao
@@ -84,6 +105,22 @@ interface DownloadDao {
     @Query("SELECT * FROM downloads WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): DownloadEntity?
 
+    @Query(
+        """
+        SELECT * FROM downloads
+        WHERE sourceUrl = :sourceUrl
+          AND mediaType = :mediaType
+          AND qualityLabel = :qualityLabel
+          AND status IN ('QUEUED', 'DOWNLOADING', 'PAUSED')
+        LIMIT 1
+        """
+    )
+    suspend fun findActiveDuplicate(
+        sourceUrl: String,
+        mediaType: MediaType,
+        qualityLabel: String
+    ): DownloadEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(item: DownloadEntity)
 
@@ -100,6 +137,9 @@ interface DownloadDao {
 
     @Query("UPDATE downloads SET status = :status, speedBytesPerSec = 0, errorMessage = :error WHERE id = :id")
     suspend fun updateStatus(id: String, status: DownloadStatus, error: String? = null)
+
+    @Query("UPDATE downloads SET streamUrl = :streamUrl, audioStreamUrl = :audioStreamUrl WHERE id = :id")
+    suspend fun updateStreamUrls(id: String, streamUrl: String, audioStreamUrl: String?)
 
     @Query(
         "UPDATE downloads SET status = 'COMPLETED', downloadedBytes = :finalSize, totalBytes = :finalSize, speedBytesPerSec = 0, localUri = :localUri, displayPath = :displayPath, completedAt = :completedAt, errorMessage = NULL WHERE id = :id"
@@ -165,7 +205,7 @@ class BrowserHistoryRepository(private val dao: BrowserHistoryDao) {
 
 @Database(
     entities = [DownloadEntity::class, BrowserHistoryEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 @TypeConverters(SnaphubTypeConverters::class)
@@ -177,8 +217,8 @@ abstract class SnaphubDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: SnaphubDatabase? = null
 
-        private val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
-            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(
                     """
                     CREATE TABLE IF NOT EXISTS `browser_history` (
@@ -193,6 +233,22 @@ abstract class SnaphubDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `downloads` ADD COLUMN `engineType` TEXT NOT NULL DEFAULT 'DIRECT_HTTP'")
+                db.execSQL("ALTER TABLE `downloads` ADD COLUMN `formatId` TEXT")
+                db.execSQL("ALTER TABLE `downloads` ADD COLUMN `formatSelector` TEXT")
+                db.execSQL("ALTER TABLE `downloads` ADD COLUMN `audioStreamUrl` TEXT")
+                db.execSQL("ALTER TABLE `downloads` ADD COLUMN `videoCodec` TEXT")
+                db.execSQL("ALTER TABLE `downloads` ADD COLUMN `audioCodec` TEXT")
+                db.execSQL("ALTER TABLE `downloads` ADD COLUMN `requiresMerge` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `downloads` ADD COLUMN `requiresAudioExtraction` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `downloads` ADD COLUMN `targetAudioFormat` TEXT")
+                db.execSQL("ALTER TABLE `downloads` ADD COLUMN `requestHeadersJson` TEXT")
+                db.execSQL("ALTER TABLE `downloads` ADD COLUMN `retryCount` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): SnaphubDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -200,7 +256,7 @@ abstract class SnaphubDatabase : RoomDatabase() {
                     SnaphubDatabase::class.java,
                     "snaphub_downloads.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

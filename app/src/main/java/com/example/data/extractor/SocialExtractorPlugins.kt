@@ -1,352 +1,160 @@
 package com.example.data.extractor
 
+import android.content.Context
+import com.example.domain.model.DownloadEngineType
 import com.example.domain.model.ExtractedMediaInfo
+import com.example.domain.model.ExtractionErrorCode
 import com.example.domain.model.MediaQualityOption
 import com.example.domain.model.MediaType
-import okhttp3.MediaType.Companion.toMediaType
+import com.example.domain.model.StreamKind
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
 private const val MOBILE_CHROME_UA =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
 
+private fun OkHttpClient.withExtractorTimeout(): OkHttpClient =
+    newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .callTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+sealed interface PluginExtractionOutcome {
+    data class Success(val mediaInfo: ExtractedMediaInfo) : PluginExtractionOutcome
+    data class Failure(
+        val errorCode: ExtractionErrorCode,
+        val message: String,
+        val thumbnailUrl: String? = null,
+        val title: String? = null,
+        val stopFallback: Boolean = false
+    ) : PluginExtractionOutcome
+    data object NotHandled : PluginExtractionOutcome
+}
+
 /**
- * Extracts YouTube videos & YouTube Shorts via InnerTube player API.
+ * Primary YouTube & YouTube Shorts extractor powered by `youtubedl-android` (yt-dlp + FFmpeg).
+ * Never fakes video results using thumbnails or brittle custom InnerTube requests.
  */
 class YouTubeExtractorPlugin(
-    private val okHttpClient: OkHttpClient
+    private val context: Context,
+    private val ytDlpEngineManager: YtDlpEngineManager
 ) : ExtractorPlugin {
-
-    private val videoIdPattern = Pattern.compile(
-        """(?:youtube\.com/(?:shorts/|watch\?(?:[^#&]*&)*v=|embed/|v/|live/)|youtu\.be/)([A-Za-z0-9_-]{11})""",
-        Pattern.CASE_INSENSITIVE
-    )
 
     override fun supports(url: String): Boolean {
         val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
         return "youtube.com" in host || "youtu.be" in host
     }
 
-    override suspend fun extract(url: String): ExtractedMediaInfo? {
-        val matcher = videoIdPattern.matcher(url)
-        val videoId = if (matcher.find()) matcher.group(1) else null
-        if (videoId.isNullOrBlank()) return null
-
+    override suspend fun extractWithOutcome(url: String): PluginExtractionOutcome {
         val isShort = "/shorts/" in url.lowercase()
-        val platformLabel = if (isShort) "YouTube Shorts" else "YouTube"
-
-        val profiles = listOf(
-            InnerTubeProfile(
-                clientName = "IOS",
-                clientVersion = "19.45.4",
-                userAgent = "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)",
-                extraContext = JSONObject().apply {
-                    put("deviceMake", "Apple")
-                    put("deviceModel", "iPhone16,2")
-                    put("osName", "iPhone")
-                    put("osVersion", "18.1.0.22B83")
-                }
-            ),
-            InnerTubeProfile(
-                clientName = "ANDROID_VR",
-                clientVersion = "1.60.19",
-                userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-                extraContext = JSONObject().apply {
-                    put("deviceMake", "Oculus")
-                    put("deviceModel", "Quest 3")
-                    put("osName", "Android")
-                    put("osVersion", "12L")
-                    put("androidSdkVersion", 32)
-                }
-            ),
-            InnerTubeProfile(
-                clientName = "ANDROID",
-                clientVersion = "19.44.38",
-                userAgent = "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip",
-                extraContext = JSONObject().apply {
-                    put("osName", "Android")
-                    put("osVersion", "14")
-                    put("androidSdkVersion", 34)
-                }
-            ),
-            InnerTubeProfile(
-                clientName = "WEB_EMBEDDED_PLAYER",
-                clientVersion = "1.20241120.01.00",
-                userAgent = MOBILE_CHROME_UA,
-                extraContext = JSONObject().apply {
-                    put("platform", "DESKTOP")
-                }
-            )
-        )
-
-        var bestTitle: String? = null
-        var bestAuthor: String? = null
-        var bestThumb: String? = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
-        var durationSec: Int? = null
-        val collectedOptions = mutableListOf<MediaQualityOption>()
-        val seenKeys = hashSetOf<String>()
-
-        for (profile in profiles) {
-            val playerJson = callInnerTubePlayer(videoId, profile) ?: continue
-            val videoDetails = playerJson.optJSONObject("videoDetails")
-            if (bestTitle.isNullOrBlank()) {
-                bestTitle = videoDetails?.optString("title")?.takeIf { it.isNotBlank() }
-            }
-            if (bestAuthor.isNullOrBlank()) {
-                bestAuthor = videoDetails?.optString("author")?.takeIf { it.isNotBlank() }
-            }
-            if (durationSec == null) {
-                durationSec = videoDetails?.optString("lengthSeconds")?.toIntOrNull()
-            }
-            videoDetails?.optJSONObject("thumbnail")?.optJSONArray("thumbnails")?.let { thumbs ->
-                if (thumbs.length() > 0) {
-                    val last = thumbs.optJSONObject(thumbs.length() - 1)
-                    last?.optString("url")?.takeIf { it.isNotBlank() }?.let { bestThumb = it }
-                }
-            }
-
-            val streamingData = playerJson.optJSONObject("streamingData") ?: continue
-            parseFormatArray(
-                array = streamingData.optJSONArray("formats"),
-                hasAudioDefault = true,
-                durationSec = durationSec,
-                seenKeys = seenKeys,
-                out = collectedOptions
-            )
-            parseFormatArray(
-                array = streamingData.optJSONArray("adaptiveFormats"),
-                hasAudioDefault = false,
-                durationSec = durationSec,
-                seenKeys = seenKeys,
-                out = collectedOptions
-            )
-
-            if (collectedOptions.any { it.mediaType == MediaType.VIDEO && it.hasAudio } &&
-                collectedOptions.any { it.mediaType == MediaType.AUDIO }
-            ) {
-                break
-            }
-        }
-
-        if (collectedOptions.isEmpty()) {
-            // Try oEmbed with canonical watch URL (works reliably even for /shorts/ IDs)
-            val canonicalUrl = "https://www.youtube.com/watch?v=$videoId"
-            val oembed = fetchJson("https://www.youtube.com/oembed?url=${URLEncoder.encode(canonicalUrl, "UTF-8")}&format=json")
-            if (oembed != null) {
-                bestTitle = bestTitle ?: oembed.optString("title").takeIf { it.isNotBlank() }
-                bestAuthor = bestAuthor ?: oembed.optString("author_name").takeIf { it.isNotBlank() }
-                bestThumb = oembed.optString("thumbnail_url").takeIf { it.isNotBlank() } ?: bestThumb
-                bestThumb?.let { thumb ->
-                    collectedOptions.add(
-                        MediaQualityOption(
-                            id = "yt_thumb_hd",
-                            label = "Thumbnail HD",
-                            qualityTag = "HD",
-                            formatExtension = "jpg",
-                            mimeType = "image/jpeg",
-                            estimatedSizeBytes = 250_000L,
-                            streamUrl = thumb,
-                            mediaType = MediaType.IMAGE
+        val platformOverride = if (isShort) "YouTube Shorts" else "YouTube"
+        return when (val res = ytDlpEngineManager.extractMetadata(context, url, platformOverride)) {
+            is YtDlpMetadataResult.Success -> PluginExtractionOutcome.Success(res.mediaInfo)
+            is YtDlpMetadataResult.Failure -> {
+                if (res.errorCode == ExtractionErrorCode.FORMAT_NOT_FOUND && !res.thumbnailUrl.isNullOrBlank()) {
+                    PluginExtractionOutcome.Success(
+                        ExtractedMediaInfo(
+                            sourceUrl = url,
+                            platformName = platformOverride,
+                            title = res.title ?: platformOverride,
+                            thumbnailUrl = res.thumbnailUrl,
+                            options = listOf(
+                                MediaQualityOption(
+                                    id = "yt_thumb_only",
+                                    label = "Thumbnail Video (Gambar Saja)",
+                                    qualityTag = "HD",
+                                    formatExtension = "jpg",
+                                    mimeType = "image/jpeg",
+                                    estimatedSizeBytes = 240_000L,
+                                    streamUrl = res.thumbnailUrl,
+                                    mediaType = MediaType.IMAGE,
+                                    hasAudio = false,
+                                    engineType = DownloadEngineType.DIRECT_HTTP,
+                                    streamKind = StreamKind.THUMBNAIL_ONLY
+                                )
+                            ),
+                            extractionNote = "Video dan audio tidak tersedia dari server; hanya thumbnail yang dapat diambil.",
+                            extractionEngineLabel = "yt-dlp",
+                            isThumbnailOnly = true
                         )
                     )
-                }
-                return ExtractedMediaInfo(
-                    sourceUrl = url,
-                    platformName = platformLabel,
-                    title = bestTitle ?: "$platformLabel ($videoId)",
-                    author = bestAuthor,
-                    thumbnailUrl = bestThumb,
-                    durationSeconds = durationSec,
-                    options = collectedOptions,
-                    extractionNote = "YouTube membatasi ekstraksi langsung dari IP ini. Buka video di tab Browser lalu putar sejenak sebelum menekan Pindai Media."
-                )
-            }
-            return null
-        }
-
-        // Also add high-res thumbnail as downloadable image
-        bestThumb?.let { thumb ->
-            if (seenKeys.add("IMAGE|thumb")) {
-                collectedOptions.add(
-                    MediaQualityOption(
-                        id = "yt_thumb",
-                        label = "Gambar Thumbnail HD",
-                        qualityTag = "HD",
-                        formatExtension = "jpg",
-                        mimeType = "image/jpeg",
-                        estimatedSizeBytes = 240_000L,
-                        streamUrl = thumb,
-                        mediaType = MediaType.IMAGE
-                    )
-                )
-            }
-        }
-
-        val sorted = collectedOptions.sortedWith(
-            compareBy<MediaQualityOption>(
-                {
-                    when (it.mediaType) {
-                        MediaType.VIDEO -> if (it.hasAudio) 0 else 1
-                        MediaType.AUDIO -> 2
-                        MediaType.IMAGE -> 3
-                    }
-                },
-                { -extractNumericQuality(it.qualityTag) }
-            )
-        )
-
-        return ExtractedMediaInfo(
-            sourceUrl = url,
-            platformName = platformLabel,
-            title = bestTitle ?: "$platformLabel ($videoId)",
-            author = bestAuthor,
-            thumbnailUrl = bestThumb,
-            durationSeconds = durationSec,
-            options = sorted
-        )
-    }
-
-    private data class InnerTubeProfile(
-        val clientName: String,
-        val clientVersion: String,
-        val userAgent: String,
-        val extraContext: JSONObject
-    )
-
-    private fun callInnerTubePlayer(videoId: String, profile: InnerTubeProfile): JSONObject? {
-        val clientObj = JSONObject().apply {
-            put("clientName", profile.clientName)
-            put("clientVersion", profile.clientVersion)
-            put("hl", "id")
-            put("gl", "ID")
-            val keys = profile.extraContext.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                put(k, profile.extraContext.get(k))
-            }
-        }
-        val payload = JSONObject().apply {
-            put("videoId", videoId)
-            put("context", JSONObject().put("client", clientObj))
-            put("contentCheckOk", true)
-            put("racyCheckOk", true)
-        }
-
-        val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
-        val req = Request.Builder()
-            .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-            .header("User-Agent", profile.userAgent)
-            .header("Content-Type", "application/json")
-            .header("Origin", "https://www.youtube.com")
-            .post(body)
-            .build()
-
-        return runCatching {
-            okHttpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                val raw = resp.body?.string() ?: return@use null
-                JSONObject(raw)
-            }
-        }.getOrNull()
-    }
-
-    private fun parseFormatArray(
-        array: JSONArray?,
-        hasAudioDefault: Boolean,
-        durationSec: Int?,
-        seenKeys: MutableSet<String>,
-        out: MutableList<MediaQualityOption>
-    ) {
-        if (array == null) return
-        for (i in 0 until array.length()) {
-            val fmt = array.optJSONObject(i) ?: continue
-            val directUrl = fmt.optString("url").takeIf { it.startsWith("http") } ?: continue
-            val rawMime = fmt.optString("mimeType", "")
-            val mime = rawMime.substringBefore(";").trim().ifBlank { "video/mp4" }
-
-            val mediaType = when {
-                mime.startsWith("audio/") -> MediaType.AUDIO
-                mime.startsWith("video/") -> MediaType.VIDEO
-                else -> continue
-            }
-
-            if (mediaType == MediaType.VIDEO && !mime.contains("mp4") && !mime.contains("webm")) continue
-
-            val ext = when {
-                mime == "audio/mp4" -> "m4a"
-                mime.startsWith("audio/") -> "webm"
-                mime == "video/webm" -> "webm"
-                else -> "mp4"
-            }
-
-            val qualityLabel = fmt.optString("qualityLabel").takeIf { it.isNotBlank() }
-                ?: fmt.optInt("height").takeIf { it > 0 }?.let { "${it}p" }
-                ?: if (mediaType == MediaType.AUDIO) {
-                    val kbps = (fmt.optLong("bitrate") / 1000L).coerceAtLeast(128L)
-                    "${kbps}kbps"
                 } else {
-                    "HD"
+                    PluginExtractionOutcome.Failure(
+                        errorCode = res.errorCode,
+                        message = res.message,
+                        thumbnailUrl = res.thumbnailUrl,
+                        title = res.title,
+                        stopFallback = true
+                    )
                 }
-
-            val dedupeKey = "${mediaType.name}|$qualityLabel|$ext|$hasAudioDefault"
-            if (!seenKeys.add(dedupeKey)) continue
-
-            val contentLength = fmt.optString("contentLength").toLongOrNull()?.takeIf { it > 0L }
-                ?: run {
-                    val bitrate = fmt.optLong("bitrate", 0L)
-                    val dur = durationSec ?: 30
-                    if (bitrate > 0L) (bitrate * dur) / 8L else if (mediaType == MediaType.AUDIO) 2_400_000L else 12_000_000L
-                }
-
-            val label = when {
-                mediaType == MediaType.VIDEO && hasAudioDefault -> "Video $qualityLabel (Dengan Audio)"
-                mediaType == MediaType.VIDEO -> "Video $qualityLabel (Video Only • ${ext.uppercase()})"
-                else -> "Audio (${ext.uppercase()} • $qualityLabel)"
             }
-
-            out.add(
-                MediaQualityOption(
-                    id = "yt_${fmt.optInt("itag", i)}_${out.size}",
-                    label = label,
-                    qualityTag = qualityLabel,
-                    formatExtension = ext,
-                    mimeType = mime,
-                    estimatedSizeBytes = contentLength,
-                    streamUrl = directUrl,
-                    mediaType = mediaType,
-                    hasAudio = hasAudioDefault || mediaType == MediaType.AUDIO
-                )
-            )
         }
     }
 
-    private fun extractNumericQuality(tag: String): Int {
-        return Regex("""(\d+)""").find(tag)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-    }
-
-    private fun fetchJson(url: String): JSONObject? {
-        val req = Request.Builder().url(url).header("User-Agent", MOBILE_CHROME_UA).get().build()
-        return runCatching {
-            okHttpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                resp.body?.string()?.let { JSONObject(it) }
-            }
-        }.getOrNull()
-    }
+    override suspend fun extract(url: String): ExtractedMediaInfo? =
+        (extractWithOutcome(url) as? PluginExtractionOutcome.Success)?.mediaInfo
 }
 
 /**
- * Extracts TikTok videos (HD no watermark, SD, MP3 audio, and photo carousels).
+ * Primary yt-dlp extractor for supported social media platforms (TikTok, Instagram, Facebook, X, Reddit, Vimeo, Dailymotion, Pinterest, etc.).
+ * Falls back cleanly to specialized platform plugins only when non-fatal extraction errors occur.
+ */
+class YtDlpSocialExtractorPlugin(
+    private val context: Context,
+    private val ytDlpEngineManager: YtDlpEngineManager
+) : ExtractorPlugin {
+
+    private val supportedHosts = listOf(
+        "tiktok.com", "instagram.com", "instagr.am",
+        "facebook.com", "fb.watch", "fb.com",
+        "x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com",
+        "reddit.com", "redd.it", "vimeo.com",
+        "dailymotion.com", "dai.ly", "pinterest.", "pin.it",
+        "soundcloud.com", "twitch.tv", "bilibili.com", "b23.tv",
+        "threads.net"
+    )
+
+    override fun supports(url: String): Boolean {
+        val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        return supportedHosts.any { it in host }
+    }
+
+    override suspend fun extractWithOutcome(url: String): PluginExtractionOutcome {
+        return when (val res = ytDlpEngineManager.extractMetadata(context, url)) {
+            is YtDlpMetadataResult.Success -> PluginExtractionOutcome.Success(res.mediaInfo)
+            is YtDlpMetadataResult.Failure -> {
+                val hardStop = res.errorCode == ExtractionErrorCode.DRM_PROTECTED ||
+                    res.errorCode == ExtractionErrorCode.LOGIN_REQUIRED
+                PluginExtractionOutcome.Failure(
+                    errorCode = res.errorCode,
+                    message = res.message,
+                    thumbnailUrl = res.thumbnailUrl,
+                    title = res.title,
+                    stopFallback = hardStop
+                )
+            }
+        }
+    }
+
+    override suspend fun extract(url: String): ExtractedMediaInfo? =
+        (extractWithOutcome(url) as? PluginExtractionOutcome.Success)?.mediaInfo
+}
+
+/**
+ * Fallback TikTok extractor (TikWM JSON API with strict validation and timeout).
  */
 class TikTokExtractorPlugin(
-    private val okHttpClient: OkHttpClient
+    okHttpClient: OkHttpClient
 ) : ExtractorPlugin {
+
+    private val client = okHttpClient.withExtractorTimeout()
 
     override fun supports(url: String): Boolean {
         val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
@@ -362,7 +170,7 @@ class TikTokExtractorPlugin(
             .build()
 
         val root = runCatching {
-            okHttpClient.newCall(apiReq).execute().use { resp ->
+            client.newCall(apiReq).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 resp.body?.string()?.let { JSONObject(it) }
             }
@@ -378,6 +186,7 @@ class TikTokExtractorPlugin(
         val duration = data.optInt("duration").takeIf { it > 0 }
 
         val options = mutableListOf<MediaQualityOption>()
+        val headers = mapOf("Referer" to "https://www.tiktok.com/")
 
         data.optString("hdplay").takeIf { it.startsWith("http") }?.let { hdUrl ->
             options.add(
@@ -385,11 +194,15 @@ class TikTokExtractorPlugin(
                     id = "tt_hd",
                     label = "Video HD Tanpa Watermark",
                     qualityTag = "1080p",
+                    videoQuality = "1080p",
+                    audioQuality = "AAC",
                     formatExtension = "mp4",
                     mimeType = "video/mp4",
                     estimatedSizeBytes = data.optLong("hd_size").takeIf { it > 0L } ?: 14_000_000L,
                     streamUrl = hdUrl,
-                    mediaType = MediaType.VIDEO
+                    mediaType = MediaType.VIDEO,
+                    engineType = DownloadEngineType.CUSTOM_EXTRACTOR,
+                    headers = headers
                 )
             )
         }
@@ -400,11 +213,15 @@ class TikTokExtractorPlugin(
                     id = "tt_sd",
                     label = "Video Tanpa Watermark",
                     qualityTag = "720p",
+                    videoQuality = "720p",
+                    audioQuality = "AAC",
                     formatExtension = "mp4",
                     mimeType = "video/mp4",
                     estimatedSizeBytes = data.optLong("size").takeIf { it > 0L } ?: 8_000_000L,
                     streamUrl = sdUrl,
-                    mediaType = MediaType.VIDEO
+                    mediaType = MediaType.VIDEO,
+                    engineType = DownloadEngineType.CUSTOM_EXTRACTOR,
+                    headers = headers
                 )
             )
         }
@@ -415,11 +232,15 @@ class TikTokExtractorPlugin(
                     id = "tt_wm",
                     label = "Video Asli (Watermark)",
                     qualityTag = "480p",
+                    videoQuality = "480p",
+                    audioQuality = "AAC",
                     formatExtension = "mp4",
                     mimeType = "video/mp4",
                     estimatedSizeBytes = data.optLong("wm_size").takeIf { it > 0L } ?: 7_000_000L,
                     streamUrl = wmUrl,
-                    mediaType = MediaType.VIDEO
+                    mediaType = MediaType.VIDEO,
+                    engineType = DownloadEngineType.CUSTOM_EXTRACTOR,
+                    headers = headers
                 )
             )
         }
@@ -437,7 +258,9 @@ class TikTokExtractorPlugin(
                             mimeType = "image/jpeg",
                             estimatedSizeBytes = 900_000L,
                             streamUrl = imgUrl,
-                            mediaType = MediaType.IMAGE
+                            mediaType = MediaType.IMAGE,
+                            hasAudio = false,
+                            engineType = DownloadEngineType.DIRECT_HTTP
                         )
                     )
                 }
@@ -450,11 +273,14 @@ class TikTokExtractorPlugin(
                     id = "tt_mp3",
                     label = "Audio / Musik TikTok (MP3)",
                     qualityTag = "320kbps",
+                    audioQuality = "MP3 320kbps",
                     formatExtension = "mp3",
                     mimeType = "audio/mpeg",
                     estimatedSizeBytes = 2_800_000L,
                     streamUrl = musicUrl,
-                    mediaType = MediaType.AUDIO
+                    mediaType = MediaType.AUDIO,
+                    engineType = DownloadEngineType.CUSTOM_EXTRACTOR,
+                    headers = headers
                 )
             )
         }
@@ -468,18 +294,20 @@ class TikTokExtractorPlugin(
             author = author,
             thumbnailUrl = cover,
             durationSeconds = duration,
-            options = options
+            options = options,
+            extractionEngineLabel = "TikTok Fallback Extractor"
         )
     }
 }
 
 /**
- * Extracts X / Twitter videos, GIFs, and HD photos via FxTwitter / VxTwitter JSON APIs.
+ * Fallback X / Twitter extractor via FxTwitter JSON API.
  */
 class TwitterXExtractorPlugin(
-    private val okHttpClient: OkHttpClient
+    okHttpClient: OkHttpClient
 ) : ExtractorPlugin {
 
+    private val client = okHttpClient.withExtractorTimeout()
     private val tweetPattern = Pattern.compile(
         """(?:twitter\.com|x\.com|fxtwitter\.com|vxtwitter\.com)/([^/]+)/status/(\d+)""",
         Pattern.CASE_INSENSITIVE
@@ -503,7 +331,7 @@ class TwitterXExtractorPlugin(
             .build()
 
         val json = runCatching {
-            okHttpClient.newCall(req).execute().use { resp ->
+            client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 resp.body?.string()?.let { JSONObject(it) }
             }
@@ -516,6 +344,7 @@ class TwitterXExtractorPlugin(
 
         val options = mutableListOf<MediaQualityOption>()
         var thumb: String? = null
+        val headers = mapOf("Referer" to "https://x.com/")
 
         media.optJSONArray("videos")?.let { videos ->
             for (i in 0 until videos.length()) {
@@ -538,11 +367,15 @@ class TwitterXExtractorPlugin(
                                 id = "x_vid_${i}_$j",
                                 label = "Video X ($quality)",
                                 qualityTag = quality,
+                                videoQuality = quality,
+                                audioQuality = "AAC",
                                 formatExtension = "mp4",
                                 mimeType = "video/mp4",
                                 estimatedSizeBytes = if (bitrate > 0L) (bitrate * 15L) / 8L else 9_000_000L,
                                 streamUrl = vUrl,
-                                mediaType = MediaType.VIDEO
+                                mediaType = MediaType.VIDEO,
+                                engineType = DownloadEngineType.CUSTOM_EXTRACTOR,
+                                headers = headers
                             )
                         )
                     }
@@ -554,11 +387,15 @@ class TwitterXExtractorPlugin(
                                 id = "x_vid_$i",
                                 label = "Video X HD",
                                 qualityTag = "720p",
+                                videoQuality = "720p",
+                                audioQuality = "AAC",
                                 formatExtension = "mp4",
                                 mimeType = "video/mp4",
                                 estimatedSizeBytes = 10_000_000L,
                                 streamUrl = vUrl,
-                                mediaType = MediaType.VIDEO
+                                mediaType = MediaType.VIDEO,
+                                engineType = DownloadEngineType.CUSTOM_EXTRACTOR,
+                                headers = headers
                             )
                         )
                     }
@@ -580,7 +417,9 @@ class TwitterXExtractorPlugin(
                         mimeType = "image/jpeg",
                         estimatedSizeBytes = 1_200_000L,
                         streamUrl = pUrl,
-                        mediaType = MediaType.IMAGE
+                        mediaType = MediaType.IMAGE,
+                        hasAudio = false,
+                        engineType = DownloadEngineType.DIRECT_HTTP
                     )
                 )
             }
@@ -594,17 +433,20 @@ class TwitterXExtractorPlugin(
             title = title,
             author = author,
             thumbnailUrl = thumb,
-            options = options
+            options = options,
+            extractionEngineLabel = "X / Twitter Fallback"
         )
     }
 }
 
 /**
- * Extracts Reddit videos, audio, and gallery images via Reddit's .json endpoint.
+ * Fallback Reddit extractor via Reddit's .json endpoint.
  */
 class RedditExtractorPlugin(
-    private val okHttpClient: OkHttpClient
+    okHttpClient: OkHttpClient
 ) : ExtractorPlugin {
+
+    private val client = okHttpClient.withExtractorTimeout()
 
     override fun supports(url: String): Boolean {
         val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
@@ -621,7 +463,7 @@ class RedditExtractorPlugin(
             .build()
 
         val rootArray = runCatching {
-            okHttpClient.newCall(req).execute().use { resp ->
+            client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 resp.body?.string()?.let { JSONArray(it) }
             }
@@ -646,29 +488,56 @@ class RedditExtractorPlugin(
             if (fallbackUrl != null) {
                 val height = redditVideo.optInt("height", 720)
                 val duration = redditVideo.optInt("duration", 20)
+                val baseDir = fallbackUrl.substringBeforeLast("/")
+                val audioUrl = "$baseDir/DASH_AUDIO_128.mp4"
+
                 options.add(
                     MediaQualityOption(
-                        id = "reddit_vid_primary",
-                        label = "Video Reddit (${height}p)",
+                        id = "reddit_vid_merged",
+                        label = "Video Reddit (${height}p • Dengan Audio)",
                         qualityTag = "${height}p",
+                        videoQuality = "${height}p",
+                        audioQuality = "128kbps AAC",
+                        formatExtension = "mp4",
+                        mimeType = "video/mp4",
+                        estimatedSizeBytes = (duration * 680_000L).coerceAtLeast(2_000_000L),
+                        streamUrl = fallbackUrl,
+                        audioStreamUrl = audioUrl,
+                        mediaType = MediaType.VIDEO,
+                        hasAudio = true,
+                        engineType = DownloadEngineType.DIRECT_HTTP,
+                        requiresMerge = true,
+                        streamKind = StreamKind.SEPARATE_AV
+                    )
+                )
+                options.add(
+                    MediaQualityOption(
+                        id = "reddit_vid_only",
+                        label = "Video Reddit (${height}p • Tanpa Audio)",
+                        qualityTag = "${height}p",
+                        videoQuality = "${height}p",
+                        audioQuality = "Tanpa Audio",
                         formatExtension = "mp4",
                         mimeType = "video/mp4",
                         estimatedSizeBytes = (duration * 650_000L).coerceAtLeast(2_000_000L),
                         streamUrl = fallbackUrl,
-                        mediaType = MediaType.VIDEO
+                        mediaType = MediaType.VIDEO,
+                        hasAudio = false,
+                        engineType = DownloadEngineType.DIRECT_HTTP
                     )
                 )
-                val baseDir = fallbackUrl.substringBeforeLast("/")
                 options.add(
                     MediaQualityOption(
                         id = "reddit_audio",
                         label = "Audio Reddit (M4A)",
                         qualityTag = "128kbps",
+                        audioQuality = "128kbps AAC",
                         formatExtension = "m4a",
                         mimeType = "audio/mp4",
                         estimatedSizeBytes = (duration * 16_000L).coerceAtLeast(300_000L),
-                        streamUrl = "$baseDir/DASH_AUDIO_128.mp4",
-                        mediaType = MediaType.AUDIO
+                        streamUrl = audioUrl,
+                        mediaType = MediaType.AUDIO,
+                        engineType = DownloadEngineType.DIRECT_HTTP
                     )
                 )
             }
@@ -687,7 +556,9 @@ class RedditExtractorPlugin(
                             mimeType = "image/jpeg",
                             estimatedSizeBytes = 1_100_000L,
                             streamUrl = srcUrl,
-                            mediaType = MediaType.IMAGE
+                            mediaType = MediaType.IMAGE,
+                            hasAudio = false,
+                            engineType = DownloadEngineType.DIRECT_HTTP
                         )
                     )
                 }
@@ -702,18 +573,20 @@ class RedditExtractorPlugin(
             title = title,
             author = author,
             thumbnailUrl = thumb,
-            options = options
+            options = options,
+            extractionEngineLabel = "Reddit JSON Extractor"
         )
     }
 }
 
 /**
- * Extracts Vimeo progressive MP4 streams directly from Vimeo's player config JSON.
+ * Fallback Vimeo extractor via player config JSON.
  */
 class VimeoExtractorPlugin(
-    private val okHttpClient: OkHttpClient
+    okHttpClient: OkHttpClient
 ) : ExtractorPlugin {
 
+    private val client = okHttpClient.withExtractorTimeout()
     private val vimeoIdPattern = Pattern.compile("""vimeo\.com/(?:video/)?(\d+)""", Pattern.CASE_INSENSITIVE)
 
     override fun supports(url: String): Boolean {
@@ -723,8 +596,7 @@ class VimeoExtractorPlugin(
 
     override suspend fun extract(url: String): ExtractedMediaInfo? {
         val matcher = vimeoIdPattern.matcher(url)
-        val id = if (matcher.find()) matcher.group(1) else null
-        if (id.isNullOrBlank()) return null
+        val id = if (matcher.find()) matcher.group(1) else return null
 
         val req = Request.Builder()
             .url("https://player.vimeo.com/video/$id/config")
@@ -734,7 +606,7 @@ class VimeoExtractorPlugin(
             .build()
 
         val json = runCatching {
-            okHttpClient.newCall(req).execute().use { resp ->
+            client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 resp.body?.string()?.let { JSONObject(it) }
             }
@@ -742,6 +614,7 @@ class VimeoExtractorPlugin(
 
         val videoObj = json.optJSONObject("video")
         val title = videoObj?.optString("title")?.takeIf { it.isNotBlank() } ?: "Video Vimeo"
+        val duration = videoObj?.optInt("duration")?.takeIf { it > 0 }
         val thumb = videoObj?.optJSONObject("thumbs")?.optString("base")?.takeIf { it.startsWith("http") }
         val progressive = json.optJSONObject("request")?.optJSONObject("files")?.optJSONArray("progressive")
             ?: return null
@@ -756,11 +629,15 @@ class VimeoExtractorPlugin(
                     id = "vimeo_$i",
                     label = "Video Vimeo $quality",
                     qualityTag = quality,
+                    videoQuality = quality,
+                    audioQuality = "AAC",
                     formatExtension = "mp4",
                     mimeType = "video/mp4",
                     estimatedSizeBytes = 16_000_000L,
                     streamUrl = streamUrl,
-                    mediaType = MediaType.VIDEO
+                    mediaType = MediaType.VIDEO,
+                    engineType = DownloadEngineType.CUSTOM_EXTRACTOR,
+                    headers = mapOf("Referer" to "https://vimeo.com/")
                 )
             )
         }
@@ -771,18 +648,21 @@ class VimeoExtractorPlugin(
             platformName = "Vimeo",
             title = title,
             thumbnailUrl = thumb,
-            options = options
+            durationSeconds = duration,
+            options = options,
+            extractionEngineLabel = "Vimeo Config Fallback"
         )
     }
 }
 
 /**
- * Extracts Instagram Reels, Posts, and IGTV videos/images via embed & GraphQL metadata scraping.
+ * Fallback Instagram extractor (Reels/Posts/IGTV embed metadata).
  */
 class InstagramExtractorPlugin(
-    private val okHttpClient: OkHttpClient
+    okHttpClient: OkHttpClient
 ) : ExtractorPlugin {
 
+    private val client = okHttpClient.withExtractorTimeout()
     private val igPattern = Pattern.compile(
         """instagram\.com/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)""",
         Pattern.CASE_INSENSITIVE
@@ -825,7 +705,7 @@ class InstagramExtractorPlugin(
                 .build()
 
             val html = runCatching {
-                okHttpClient.newCall(req).execute().use { resp ->
+                client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use null
                     resp.body?.string()
                 }
@@ -854,17 +734,23 @@ class InstagramExtractorPlugin(
         }
 
         val options = mutableListOf<MediaQualityOption>()
+        val headers = mapOf("Referer" to "https://www.instagram.com/")
+
         videoUrls.forEachIndexed { idx, vUrl ->
             options.add(
                 MediaQualityOption(
                     id = "ig_vid_$idx",
                     label = if (idx == 0) "Video Instagram HD (MP4)" else "Video Instagram Alternatif #${idx + 1}",
                     qualityTag = if (idx == 0) "1080p" else "720p",
+                    videoQuality = if (idx == 0) "1080p" else "720p",
+                    audioQuality = "AAC",
                     formatExtension = "mp4",
                     mimeType = "video/mp4",
                     estimatedSizeBytes = 12_000_000L,
                     streamUrl = vUrl,
-                    mediaType = MediaType.VIDEO
+                    mediaType = MediaType.VIDEO,
+                    engineType = DownloadEngineType.CUSTOM_EXTRACTOR,
+                    headers = headers
                 )
             )
         }
@@ -878,7 +764,9 @@ class InstagramExtractorPlugin(
                     mimeType = "image/jpeg",
                     estimatedSizeBytes = 1_100_000L,
                     streamUrl = iUrl,
-                    mediaType = MediaType.IMAGE
+                    mediaType = MediaType.IMAGE,
+                    hasAudio = false,
+                    engineType = DownloadEngineType.DIRECT_HTTP
                 )
             )
         }
@@ -890,17 +778,21 @@ class InstagramExtractorPlugin(
             platformName = "Instagram",
             title = title ?: "Post Instagram ($shortcode)",
             thumbnailUrl = imageUrls.firstOrNull(),
-            options = options
+            options = options,
+            extractionEngineLabel = "Instagram Embed Fallback",
+            isThumbnailOnly = videoUrls.isEmpty()
         )
     }
 }
 
 /**
- * Extracts Facebook Videos & Reels HD/SD streams from embedded JSON fields.
+ * Fallback Facebook extractor.
  */
 class FacebookExtractorPlugin(
-    private val okHttpClient: OkHttpClient
+    okHttpClient: OkHttpClient
 ) : ExtractorPlugin {
+
+    private val client = okHttpClient.withExtractorTimeout()
 
     override fun supports(url: String): Boolean {
         val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
@@ -920,7 +812,7 @@ class FacebookExtractorPlugin(
             .build()
 
         val html = runCatching {
-            okHttpClient.newCall(req).execute().use { resp ->
+            client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 resp.body?.string()
             }
@@ -928,6 +820,7 @@ class FacebookExtractorPlugin(
 
         val options = mutableListOf<MediaQualityOption>()
         val seen = hashSetOf<String>()
+        val headers = mapOf("Referer" to "https://www.facebook.com/")
 
         fun captureField(pattern: String, id: String, label: String, quality: String) {
             val match = Regex(pattern).find(html)?.groupValues?.getOrNull(1) ?: return
@@ -941,11 +834,15 @@ class FacebookExtractorPlugin(
                         id = id,
                         label = label,
                         qualityTag = quality,
+                        videoQuality = quality,
+                        audioQuality = "AAC",
                         formatExtension = "mp4",
                         mimeType = "video/mp4",
                         estimatedSizeBytes = if (quality == "1080p") 18_000_000L else 9_000_000L,
                         streamUrl = clean,
-                        mediaType = MediaType.VIDEO
+                        mediaType = MediaType.VIDEO,
+                        engineType = DownloadEngineType.CUSTOM_EXTRACTOR,
+                        headers = headers
                     )
                 )
             }
@@ -968,17 +865,20 @@ class FacebookExtractorPlugin(
             sourceUrl = url,
             platformName = "Facebook",
             title = title,
-            options = options
+            options = options,
+            extractionEngineLabel = "Facebook HTML Fallback"
         )
     }
 }
 
 /**
- * Extracts Pinterest MP4 videos and original HD images (including pin.it short links).
+ * Fallback Pinterest extractor.
  */
 class PinterestExtractorPlugin(
-    private val okHttpClient: OkHttpClient
+    okHttpClient: OkHttpClient
 ) : ExtractorPlugin {
+
+    private val client = okHttpClient.withExtractorTimeout()
 
     override fun supports(url: String): Boolean {
         val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
@@ -993,7 +893,7 @@ class PinterestExtractorPlugin(
             .build()
 
         val (finalUrl, html) = runCatching {
-            okHttpClient.newCall(req).execute().use { resp ->
+            client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 resp.request.url.toString() to (resp.body?.string() ?: "")
             }
@@ -1010,11 +910,14 @@ class PinterestExtractorPlugin(
                         id = "pin_vid_$idx",
                         label = "Video Pinterest HD",
                         qualityTag = "720p",
+                        videoQuality = "720p",
+                        audioQuality = "AAC",
                         formatExtension = "mp4",
                         mimeType = "video/mp4",
                         estimatedSizeBytes = 7_500_000L,
                         streamUrl = vUrl,
-                        mediaType = MediaType.VIDEO
+                        mediaType = MediaType.VIDEO,
+                        engineType = DownloadEngineType.DIRECT_HTTP
                     )
                 )
             }
@@ -1032,7 +935,9 @@ class PinterestExtractorPlugin(
                         mimeType = "image/jpeg",
                         estimatedSizeBytes = 1_500_000L,
                         streamUrl = imgUrl,
-                        mediaType = MediaType.IMAGE
+                        mediaType = MediaType.IMAGE,
+                        hasAudio = false,
+                        engineType = DownloadEngineType.DIRECT_HTTP
                     )
                 )
             }
@@ -1045,18 +950,20 @@ class PinterestExtractorPlugin(
             platformName = "Pinterest",
             title = "Pin Pinterest",
             thumbnailUrl = options.firstOrNull { it.mediaType == MediaType.IMAGE }?.streamUrl,
-            options = options
+            options = options,
+            extractionEngineLabel = "Pinterest Extractor"
         )
     }
 }
 
 /**
- * Extracts Dailymotion videos via Dailymotion's player metadata endpoint.
+ * Fallback Dailymotion extractor.
  */
 class DailymotionExtractorPlugin(
-    private val okHttpClient: OkHttpClient
+    okHttpClient: OkHttpClient
 ) : ExtractorPlugin {
 
+    private val client = okHttpClient.withExtractorTimeout()
     private val dmPattern = Pattern.compile(
         """(?:dailymotion\.com/(?:video|embed/video)/|dai\.ly/)([A-Za-z0-9]+)""",
         Pattern.CASE_INSENSITIVE
@@ -1077,7 +984,7 @@ class DailymotionExtractorPlugin(
             .build()
 
         val json = runCatching {
-            okHttpClient.newCall(req).execute().use { resp ->
+            client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 resp.body?.string()?.let { JSONObject(it) }
             }
@@ -1105,11 +1012,15 @@ class DailymotionExtractorPlugin(
                             id = "dm_${qKey}_$i",
                             label = "Video Dailymotion $labelTag",
                             qualityTag = labelTag,
+                            videoQuality = labelTag,
+                            audioQuality = "AAC",
                             formatExtension = "mp4",
                             mimeType = "video/mp4",
                             estimatedSizeBytes = 14_000_000L,
                             streamUrl = streamUrl,
-                            mediaType = MediaType.VIDEO
+                            mediaType = MediaType.VIDEO,
+                            engineType = DownloadEngineType.CUSTOM_EXTRACTOR,
+                            headers = mapOf("Referer" to "https://www.dailymotion.com/")
                         )
                     )
                 }
@@ -1123,7 +1034,8 @@ class DailymotionExtractorPlugin(
             title = title,
             thumbnailUrl = thumb,
             durationSeconds = duration,
-            options = options
+            options = options,
+            extractionEngineLabel = "Dailymotion Metadata Fallback"
         )
     }
 }

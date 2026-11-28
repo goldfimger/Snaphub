@@ -1,9 +1,25 @@
 package com.example
 
 import android.app.Application
+import com.example.data.download.CustomExtractorDownloadEngine
+import com.example.data.download.DirectHttpDownloadEngine
 import com.example.data.download.DownloadCoordinator
+import com.example.data.download.DownloadEngineRegistry
+import com.example.data.download.FfmpegMediaProcessor
+import com.example.data.download.YtDlpDownloadEngine
+import com.example.data.extractor.DailymotionExtractorPlugin
 import com.example.data.extractor.DefaultMediaExtractorRepository
+import com.example.data.extractor.FacebookExtractorPlugin
+import com.example.data.extractor.InstagramExtractorPlugin
 import com.example.data.extractor.MediaExtractorRepository
+import com.example.data.extractor.PinterestExtractorPlugin
+import com.example.data.extractor.RedditExtractorPlugin
+import com.example.data.extractor.TikTokExtractorPlugin
+import com.example.data.extractor.TwitterXExtractorPlugin
+import com.example.data.extractor.VimeoExtractorPlugin
+import com.example.data.extractor.YouTubeExtractorPlugin
+import com.example.data.extractor.YtDlpEngineManager
+import com.example.data.extractor.YtDlpSocialExtractorPlugin
 import com.example.data.local.BrowserHistoryRepository
 import com.example.data.local.SnaphubDatabase
 import com.example.data.preferences.SettingsRepository
@@ -32,20 +48,51 @@ class AppContainer(application: Application) {
         BrowserHistoryRepository(database.browserHistoryDao())
     }
 
+    val ytDlpEngineManager: YtDlpEngineManager by lazy {
+        YtDlpEngineManager()
+    }
+
+    val ffmpegMediaProcessor: FfmpegMediaProcessor by lazy {
+        FfmpegMediaProcessor(application)
+    }
+
     val mediaExtractorRepository: MediaExtractorRepository by lazy {
         DefaultMediaExtractorRepository(
             okHttpClient = okHttpClient,
             plugins = listOf(
-                com.example.data.extractor.YouTubeExtractorPlugin(okHttpClient),
-                com.example.data.extractor.TikTokExtractorPlugin(okHttpClient),
-                com.example.data.extractor.TwitterXExtractorPlugin(okHttpClient),
-                com.example.data.extractor.InstagramExtractorPlugin(okHttpClient),
-                com.example.data.extractor.FacebookExtractorPlugin(okHttpClient),
-                com.example.data.extractor.PinterestExtractorPlugin(okHttpClient),
-                com.example.data.extractor.DailymotionExtractorPlugin(okHttpClient),
-                com.example.data.extractor.RedditExtractorPlugin(okHttpClient),
-                com.example.data.extractor.VimeoExtractorPlugin(okHttpClient)
+                YouTubeExtractorPlugin(application, ytDlpEngineManager),
+                YtDlpSocialExtractorPlugin(application, ytDlpEngineManager),
+                TikTokExtractorPlugin(okHttpClient),
+                TwitterXExtractorPlugin(okHttpClient),
+                InstagramExtractorPlugin(okHttpClient),
+                FacebookExtractorPlugin(okHttpClient),
+                PinterestExtractorPlugin(okHttpClient),
+                DailymotionExtractorPlugin(okHttpClient),
+                RedditExtractorPlugin(okHttpClient),
+                VimeoExtractorPlugin(okHttpClient)
             )
+        )
+    }
+
+    val downloadEngineRegistry: DownloadEngineRegistry by lazy {
+        val directEngine = DirectHttpDownloadEngine(
+            okHttpClient = okHttpClient,
+            ffmpegProcessor = ffmpegMediaProcessor
+        )
+        val ytDlpEngine = YtDlpDownloadEngine(
+            context = application,
+            ytDlpEngineManager = ytDlpEngineManager,
+            ffmpegProcessor = ffmpegMediaProcessor
+        )
+        val customEngine = CustomExtractorDownloadEngine(
+            directEngine = directEngine,
+            extractorRepository = mediaExtractorRepository,
+            dao = database.downloadDao()
+        )
+        DownloadEngineRegistry(
+            engines = listOf(directEngine, ytDlpEngine, customEngine),
+            ytDlpEngineManager = ytDlpEngineManager,
+            ffmpegProcessor = ffmpegMediaProcessor
         )
     }
 
@@ -53,7 +100,8 @@ class AppContainer(application: Application) {
         DownloadCoordinator(
             context = application,
             dao = database.downloadDao(),
-            settingsRepository = settingsRepository
+            settingsRepository = settingsRepository,
+            engineRegistry = downloadEngineRegistry
         )
     }
 }
@@ -65,5 +113,7 @@ class SnaphubApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        // Initialize yt-dlp and bundled FFmpeg native engines once in background IO scope
+        container.ytDlpEngineManager.initAsync(this)
     }
 }

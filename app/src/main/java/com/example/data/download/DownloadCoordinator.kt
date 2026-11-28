@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import androidx.core.content.FileProvider
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
@@ -16,6 +17,7 @@ import com.example.data.local.DownloadDao
 import com.example.data.local.DownloadEntity
 import com.example.data.local.DownloadStatus
 import com.example.data.preferences.SettingsRepository
+import com.example.domain.model.DownloadEngineType
 import com.example.domain.model.ExtractedMediaInfo
 import com.example.domain.model.MediaQualityOption
 import com.example.util.FormatUtils
@@ -25,13 +27,16 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 class DownloadCoordinator(
     private val context: Context,
     private val dao: DownloadDao,
-    private val settingsRepository: SettingsRepository
+    private val settingsRepository: SettingsRepository,
+    private val engineRegistry: DownloadEngineRegistry? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val workManager = WorkManager.getInstance(context)
@@ -42,6 +47,13 @@ class DownloadCoordinator(
 
     fun enqueueDownload(media: ExtractedMediaInfo, option: MediaQualityOption): String {
         val downloadId = UUID.randomUUID().toString()
+        val qualityLabel = "${option.qualityTag} • ${option.formatExtension.uppercase()}"
+        val headersJson = if (option.headers.isNotEmpty()) {
+            JSONObject(option.headers).toString()
+        } else {
+            null
+        }
+
         val entity = DownloadEntity(
             id = downloadId,
             title = media.title,
@@ -49,19 +61,42 @@ class DownloadCoordinator(
             streamUrl = option.streamUrl,
             platform = media.platformName,
             mediaType = option.mediaType,
-            qualityLabel = "${option.qualityTag} • ${option.formatExtension.uppercase()}",
+            qualityLabel = qualityLabel,
             formatExtension = option.formatExtension,
             mimeType = option.mimeType,
             thumbnailUrl = media.thumbnailUrl,
             totalBytes = option.estimatedSizeBytes,
             downloadedBytes = 0L,
             speedBytesPerSec = 0L,
-            status = DownloadStatus.QUEUED
+            status = DownloadStatus.QUEUED,
+            engineType = option.engineType,
+            formatId = option.formatId,
+            formatSelector = option.formatSelector,
+            audioStreamUrl = option.audioStreamUrl,
+            videoCodec = option.videoCodec,
+            audioCodec = option.audioCodec,
+            requiresMerge = option.requiresMerge,
+            requiresAudioExtraction = option.requiresAudioExtraction,
+            targetAudioFormat = option.targetAudioFormat,
+            requestHeadersJson = headersJson
         )
 
         scope.launch {
+            val duplicate = dao.findActiveDuplicate(media.sourceUrl, option.mediaType, qualityLabel)
+            if (duplicate != null) {
+                return@launch
+            }
+
             val config = settingsRepository.storageConfig.first()
-            if (config.preferSystemDownloadManager && config.safTreeUri == null) {
+            val canUseSystemDm = config.preferSystemDownloadManager &&
+                config.safTreeUri == null &&
+                option.engineType == DownloadEngineType.DIRECT_HTTP &&
+                !option.requiresMerge &&
+                !option.requiresAudioExtraction &&
+                option.headers.isEmpty() &&
+                option.streamUrl.startsWith("http")
+
+            if (canUseSystemDm) {
                 enqueueViaAndroidDownloadManager(entity)
             } else {
                 dao.upsert(entity)
@@ -79,12 +114,17 @@ class DownloadCoordinator(
                     .setRequiredNetworkType(NetworkType.CONNECTED)
                     .build()
             )
+            .setBackoffCriteria(
+                BackoffPolicy.EXPONENTIAL,
+                15L,
+                TimeUnit.SECONDS
+            )
             .addTag("snaphub_dl_$downloadId")
             .build()
 
         workManager.enqueueUniqueWork(
             "snaphub_work_$downloadId",
-            ExistingWorkPolicy.REPLACE,
+            ExistingWorkPolicy.KEEP,
             workRequest
         )
     }
@@ -110,6 +150,7 @@ class DownloadCoordinator(
     fun pauseDownload(downloadId: String) {
         scope.launch {
             dao.updateStatus(downloadId, DownloadStatus.PAUSED, null)
+            engineRegistry?.cancel(downloadId)
             workManager.cancelUniqueWork("snaphub_work_$downloadId")
         }
     }
@@ -124,8 +165,10 @@ class DownloadCoordinator(
     fun cancelDownload(downloadId: String) {
         scope.launch {
             dao.updateStatus(downloadId, DownloadStatus.CANCELLED, null)
+            engineRegistry?.cancel(downloadId)
             workManager.cancelUniqueWork("snaphub_work_$downloadId")
             val item = dao.getById(downloadId)
+            File(context.cacheDir, "work_$downloadId").deleteRecursively()
             if (item != null) {
                 File(context.cacheDir, "part_${item.id}.${item.formatExtension}").delete()
                 dao.deleteById(downloadId)

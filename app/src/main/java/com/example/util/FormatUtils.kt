@@ -35,6 +35,18 @@ object FormatUtils {
         return formatter.format(Date(timestampMillis))
     }
 
+    fun formatDuration(seconds: Int?): String? {
+        val total = seconds?.takeIf { it > 0 } ?: return null
+        val hrs = total / 3600
+        val mins = (total % 3600) / 60
+        val secs = total % 60
+        return if (hrs > 0) {
+            String.format(Locale.US, "%d:%02d:%02d", hrs, mins, secs)
+        } else {
+            String.format(Locale.US, "%d:%02d", mins, secs)
+        }
+    }
+
     fun sanitizeFileName(raw: String, ext: String): String {
         val cleaned = raw
             .replace(Regex("[^a-zA-Z0-9._\\- ]"), "_")

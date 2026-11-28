@@ -12,6 +12,7 @@ import com.example.domain.model.ExtractedMediaInfo
 import com.example.domain.model.ExtractionResult
 import com.example.domain.model.MediaQualityOption
 import com.example.domain.model.MediaType
+import com.example.domain.model.StreamKind
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -276,12 +277,25 @@ class BrowserViewModel(
             for (i in 0 until array.length()) {
                 val obj = array.optJSONObject(i) ?: continue
                 val url = obj.optString("url")
-                if ((!url.startsWith("http") && !url.startsWith("data:")) || !seen.add(url)) continue
+                val isDrm = obj.optBoolean("isDrmProtected", false)
+                if (!isDrm && (!url.startsWith("http") && !url.startsWith("data:"))) continue
+                if (url.startsWith("blob:", ignoreCase = true) || !seen.add(url)) continue
                 val typeStr = obj.optString("type", "VIDEO")
                 val type = runCatching { MediaType.valueOf(typeStr) }.getOrDefault(MediaType.VIDEO)
+                val streamKindStr = obj.optString("streamKind", "DIRECT")
+                val streamKind = runCatching { StreamKind.valueOf(streamKindStr) }.getOrDefault(StreamKind.DIRECT)
                 val mime = obj.optString("mime", "video/mp4")
                 val label = obj.optString("label", type.displayLabel)
-                result.add(DetectedDomMedia(url = url, mediaType = type, mimeType = mime, label = label))
+                result.add(
+                    DetectedDomMedia(
+                        url = url,
+                        mediaType = type,
+                        mimeType = mime,
+                        label = label,
+                        streamKind = streamKind,
+                        isDrmProtected = isDrm
+                    )
+                )
             }
             result
         }.getOrDefault(emptyList())
@@ -335,18 +349,52 @@ class BrowserViewModel(
             (function() {
                 var results = [];
                 var seen = {};
+                function isDrmUrl(u) {
+                    var low = (u || '').toLowerCase();
+                    return low.indexOf('widevine') !== -1 || low.indexOf('playready') !== -1 ||
+                        low.indexOf('clearkey') !== -1 || low.indexOf('drmlicense') !== -1;
+                }
+                function inferKind(u) {
+                    var low = (u || '').toLowerCase();
+                    if (isDrmUrl(low)) return 'DRM_PROTECTED';
+                    if (low.indexOf('.m3u8') !== -1 || low.indexOf('format=m3u8') !== -1) return 'HLS_MANIFEST';
+                    if (low.indexOf('.mpd') !== -1 || low.indexOf('format=mpd') !== -1) return 'DASH_MANIFEST';
+                    return 'DIRECT';
+                }
                 function pushItem(url, type, mime, label) {
                     if (!url || typeof url !== 'string') return;
+                    if (url.indexOf('blob:') === 0) return;
                     if (url.indexOf('http') !== 0 && url.indexOf('data:image') !== 0) return;
                     if (seen[url]) return;
                     seen[url] = true;
-                    results.push({ url: url, type: type, mime: mime, label: label });
+                    var kind = inferKind(url);
+                    results.push({
+                        url: url,
+                        type: type,
+                        mime: mime,
+                        label: label,
+                        streamKind: kind,
+                        isDrmProtected: kind === 'DRM_PROTECTED'
+                    });
                 }
                 document.querySelectorAll('video').forEach(function(v, idx) {
-                    pushItem(v.currentSrc || v.src || v.getAttribute('data-src'), 'VIDEO', 'video/mp4', 'Video Pemutar #' + (idx + 1));
+                    var src = v.currentSrc || v.src || v.getAttribute('data-src');
+                    if (v.mediaKeys) {
+                        results.push({
+                            url: src || window.location.href + '#drm-' + idx,
+                            type: 'VIDEO',
+                            mime: 'video/mp4',
+                            label: 'Video Terproteksi DRM',
+                            streamKind: 'DRM_PROTECTED',
+                            isDrmProtected: true
+                        });
+                    } else {
+                        pushItem(src, 'VIDEO', 'video/mp4', 'Video Pemutar #' + (idx + 1));
+                    }
                     if (v.poster) pushItem(v.poster, 'IMAGE', 'image/jpeg', 'Poster Video #' + (idx + 1));
                     v.querySelectorAll('source').forEach(function(s) {
-                        pushItem(s.src || s.getAttribute('data-src'), 'VIDEO', s.type || 'video/mp4', 'Video Source');
+                        var sSrc = s.src || s.getAttribute('data-src');
+                        pushItem(sSrc, 'VIDEO', s.type || 'video/mp4', 'Video Source');
                     });
                 });
                 document.querySelectorAll('audio').forEach(function(a, idx) {
@@ -363,19 +411,51 @@ class BrowserViewModel(
                 });
                 document.querySelectorAll('a[href]').forEach(function(a) {
                     var href = a.href || '';
-                    if (/\.(mp4|webm|mov|mp3|m4a|jpg|jpeg|png|webp)(\?|$)/i.test(href)) {
+                    if (/\.(mp4|webm|mov|m3u8|mpd|mp3|m4a|jpg|jpeg|png|webp)(\?|$)/i.test(href)) {
                         var t = /\.(mp3|m4a)/i.test(href) ? 'AUDIO' : (/\.(jpg|jpeg|png|webp)/i.test(href) ? 'IMAGE' : 'VIDEO');
-                        pushItem(href, t, t === 'AUDIO' ? 'audio/mpeg' : (t === 'IMAGE' ? 'image/jpeg' : 'video/mp4'), 'Tautan Media Langsung');
+                        var m = /\.m3u8/i.test(href) ? 'application/x-mpegURL' : (/\.mpd/i.test(href) ? 'application/dash+xml' : (t === 'AUDIO' ? 'audio/mpeg' : (t === 'IMAGE' ? 'image/jpeg' : 'video/mp4')));
+                        pushItem(href, t, m, /\.m3u8|\.mpd/i.test(href) ? 'Manifest Streaming' : 'Tautan Media Langsung');
                     }
                 });
+                if (window.performance && performance.getEntriesByType) {
+                    performance.getEntriesByType('resource').forEach(function(entry) {
+                        var u = entry.name || '';
+                        if (/\.(mp4|webm|m3u8|mpd|mp3|m4a)(\?|$)/i.test(u)) {
+                            var t = /\.(mp3|m4a)/i.test(u) ? 'AUDIO' : 'VIDEO';
+                            var m = /\.m3u8/i.test(u) ? 'application/x-mpegURL' : (/\.mpd/i.test(u) ? 'application/dash+xml' : (t === 'AUDIO' ? 'audio/mpeg' : 'video/mp4'));
+                            pushItem(u, t, m, /\.m3u8/i.test(u) ? 'HLS Manifest (.m3u8)' : (/\.mpd/i.test(u) ? 'DASH Manifest (.mpd)' : 'Resource Media Terdeteksi'));
+                        }
+                    });
+                }
                 return JSON.stringify(results.slice(0, 25));
             })();
         """
 
         fun sniffNetworkMediaUrl(resourceUrl: String): DetectedDomMedia? {
             val lowerFull = resourceUrl.lowercase()
+            if (lowerFull.startsWith("blob:") || lowerFull.startsWith("data:") || lowerFull.startsWith("javascript:")) {
+                return null
+            }
             val lowerPath = resourceUrl.substringBefore("?").lowercase()
+
+            if ("widevine" in lowerFull || "playready" in lowerFull || "clearkey" in lowerFull ||
+                "drmlicense" in lowerFull || "/license?" in lowerFull
+            ) {
+                return DetectedDomMedia(
+                    url = resourceUrl,
+                    mediaType = MediaType.VIDEO,
+                    mimeType = "video/mp4",
+                    label = "Media Dilindungi DRM",
+                    streamKind = StreamKind.DRM_PROTECTED,
+                    isDrmProtected = true
+                )
+            }
+
+            val isHls = lowerPath.endsWith(".m3u8") || "format=m3u8" in lowerFull || "mime=application/vnd.apple.mpegurl" in lowerFull
+            val isDash = lowerPath.endsWith(".mpd") || "format=mpd" in lowerFull || "mime=application/dash+xml" in lowerFull
+
             val mediaType = when {
+                isHls || isDash -> MediaType.VIDEO
                 "googlevideo.com/videoplayback" in lowerFull -> {
                     if ("mime=audio" in lowerFull || "mime%3daudio" in lowerFull) MediaType.AUDIO else MediaType.VIDEO
                 }
@@ -401,20 +481,34 @@ class BrowserViewModel(
                 resourceUrl
             }
 
-            val mime = when (mediaType) {
-                MediaType.VIDEO -> if (lowerPath.endsWith(".webm")) "video/webm" else "video/mp4"
-                MediaType.AUDIO -> if (lowerPath.endsWith(".m4a") || "mime=audio" in lowerFull) "audio/mp4" else "audio/mpeg"
-                MediaType.IMAGE -> if (lowerPath.endsWith(".png")) "image/png" else "image/jpeg"
+            val streamKind = when {
+                isHls -> StreamKind.HLS_MANIFEST
+                isDash -> StreamKind.DASH_MANIFEST
+                else -> StreamKind.DIRECT
             }
+
+            val mime = when {
+                isHls -> "application/x-mpegURL"
+                isDash -> "application/dash+xml"
+                mediaType == MediaType.VIDEO -> if (lowerPath.endsWith(".webm")) "video/webm" else "video/mp4"
+                mediaType == MediaType.AUDIO -> if (lowerPath.endsWith(".m4a") || "mime=audio" in lowerFull) "audio/mp4" else "audio/mpeg"
+                else -> if (lowerPath.endsWith(".png")) "image/png" else "image/jpeg"
+            }
+
+            val label = when {
+                isHls -> "HLS Manifest (.m3u8)"
+                isDash -> "DASH Manifest (.mpd)"
+                "googlevideo.com" in lowerFull -> "YouTube ${mediaType.displayLabel} Stream"
+                else -> "Stream ${mediaType.displayLabel} (Live)"
+            }
+
             return DetectedDomMedia(
                 url = cleanedUrl,
                 mediaType = mediaType,
                 mimeType = mime,
-                label = if ("googlevideo.com" in lowerFull) {
-                    "YouTube ${mediaType.displayLabel} Stream"
-                } else {
-                    "Stream ${mediaType.displayLabel} (Live)"
-                }
+                label = label,
+                streamKind = streamKind,
+                isDrmProtected = false
             )
         }
 

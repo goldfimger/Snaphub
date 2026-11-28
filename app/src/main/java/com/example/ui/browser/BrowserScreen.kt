@@ -416,17 +416,18 @@ fun BrowserScreen(
                 .padding(16.dp)
                 .testTag("browser_scan_fab")
         ) {
+            val playableCount = state.detectedDomMedia.count { !it.isDrmProtected }
             BadgedBox(
                 badge = {
-                    if (state.detectedDomMedia.isNotEmpty()) {
+                    if (playableCount > 0) {
                         Badge {
-                            Text("${state.detectedDomMedia.size}")
+                            Text("$playableCount")
                         }
                     }
                 }
             ) {
                 Icon(
-                    imageVector = if (state.detectedDomMedia.isNotEmpty()) {
+                    imageVector = if (playableCount > 0) {
                         Icons.Rounded.Download
                     } else {
                         Icons.Rounded.TravelExplore

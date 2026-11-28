@@ -10,8 +10,6 @@ import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
-import android.util.Base64
-import android.webkit.CookieManager
 import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
@@ -26,12 +24,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
-import okhttp3.Request
-import okhttp3.Response
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.net.URI
 
 class MediaDownloadWorker(
     appContext: Context,
@@ -41,194 +36,145 @@ class MediaDownloadWorker(
     companion object {
         const val KEY_DOWNLOAD_ID = "download_id"
         const val CHANNEL_ID = "snaphub_downloads"
-        private const val CHROME_UA =
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+        private const val MAX_TRANSIENT_RETRIES = 3
     }
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val downloadId = inputData.getString(KEY_DOWNLOAD_ID) ?: return@withContext Result.failure()
         val container = (applicationContext as SnaphubApplication).container
         val dao = container.database.downloadDao()
+        val engineRegistry = container.downloadEngineRegistry
         val entity = dao.getById(downloadId) ?: return@withContext Result.failure()
+
+        if (entity.status == DownloadStatus.CANCELLED) {
+            cleanupWorkDir(downloadId)
+            return@withContext Result.success()
+        }
 
         ensureChannel()
         setForegroundSafe(createForegroundInfo(entity.title, entity.progressPercent, entity.id.hashCode()))
-
-        val partFile = File(applicationContext.cacheDir, "part_${entity.id}.${entity.formatExtension}")
         dao.updateStatus(downloadId, DownloadStatus.DOWNLOADING, null)
 
+        val workDir = File(applicationContext.cacheDir, "work_$downloadId").apply { mkdirs() }
+        val engine = engineRegistry.getEngine(entity.engineType)
+
         try {
-            // Support embedded data:base64 media seamlessly
-            if (entity.streamUrl.startsWith("data:")) {
-                val base64Part = entity.streamUrl.substringAfter("base64,", "")
-                if (base64Part.isBlank()) {
-                    dao.updateStatus(downloadId, DownloadStatus.FAILED, "Format data URI tidak valid")
-                    return@withContext Result.failure()
-                }
-                val bytes = Base64.decode(base64Part, Base64.DEFAULT)
-                FileOutputStream(partFile).use { it.write(bytes) }
-                val storageConfig = container.settingsRepository.storageConfig.first()
-                val savedLocation = persistCompletedFile(partFile, entity, storageConfig.safTreeUri)
-                partFile.delete()
-                dao.markCompleted(
-                    id = downloadId,
-                    finalSize = bytes.size.toLong(),
-                    localUri = savedLocation.first.toString(),
-                    displayPath = savedLocation.second
-                )
-                showCompletedNotification(entity.title, entity.id.hashCode())
-                return@withContext Result.success()
-            }
-
-            val existingBytes = if (partFile.exists()) partFile.length() else 0L
-            var response = executeDownloadRequest(container.okHttpClient, entity, existingBytes)
-
-            // If server rejects Range header (416), discard stale partial file and download cleanly
-            if (response.code == 416) {
-                response.close()
-                partFile.delete()
-                response = executeDownloadRequest(container.okHttpClient, entity, 0L)
-            }
-
-            response.use { resp ->
-                if (!resp.isSuccessful && resp.code != 206) {
-                    dao.updateStatus(
-                        downloadId,
-                        DownloadStatus.FAILED,
-                        "HTTP ${resp.code}: Gagal mengunduh stream"
+            val engineResult = engine.download(
+                entity = entity,
+                workDir = workDir,
+                isCancelled = { isStopped },
+                onProgress = { downloaded, total, speed ->
+                    val effectiveTotal = maxOf(total, downloaded)
+                    dao.updateProgress(
+                        id = downloadId,
+                        downloaded = downloaded,
+                        total = effectiveTotal,
+                        speed = speed,
+                        status = DownloadStatus.DOWNLOADING
                     )
-                    return@withContext Result.failure()
+                    val pct = if (effectiveTotal > 0L) {
+                        ((downloaded * 100L) / effectiveTotal).toInt().coerceIn(0, 100)
+                    } else {
+                        0
+                    }
+                    setForegroundSafe(
+                        createForegroundInfo(
+                            title = entity.title,
+                            progress = pct,
+                            notifId = entity.id.hashCode(),
+                            speedBytesPerSec = speed
+                        )
+                    )
+                }
+            )
+
+            when (engineResult) {
+                is DownloadEngineResult.Success -> {
+                    val storageConfig = container.settingsRepository.storageConfig.first()
+                    val updatedEntity = entity.copy(
+                        formatExtension = engineResult.finalExtension,
+                        mimeType = engineResult.finalMimeType
+                    )
+                    val savedLocation = persistCompletedFile(
+                        partFile = engineResult.tempFile,
+                        entity = updatedEntity,
+                        safTreeUriString = storageConfig.safTreeUri
+                    )
+                    cleanupWorkDir(downloadId)
+
+                    dao.markCompleted(
+                        id = downloadId,
+                        finalSize = engineResult.finalSizeBytes,
+                        localUri = savedLocation.first.toString(),
+                        displayPath = savedLocation.second
+                    )
+                    showCompletedNotification(entity.title, entity.id.hashCode())
+                    Result.success()
                 }
 
-                val isResumed = resp.code == 206 && partFile.exists() && partFile.length() > 0L
-                if (!isResumed && partFile.exists()) {
-                    partFile.delete()
+                is DownloadEngineResult.Cancelled -> {
+                    val latest = dao.getById(downloadId)
+                    if (latest?.status == DownloadStatus.CANCELLED || latest == null) {
+                        cleanupWorkDir(downloadId)
+                    }
+                    Result.success()
                 }
 
-                val body = resp.body ?: run {
-                    dao.updateStatus(downloadId, DownloadStatus.FAILED, "Respons server kosong")
-                    return@withContext Result.failure()
-                }
+                is DownloadEngineResult.Failure -> {
+                    val latest = dao.getById(downloadId)
+                    if (latest?.status == DownloadStatus.PAUSED || latest?.status == DownloadStatus.CANCELLED) {
+                        if (latest.status == DownloadStatus.CANCELLED) cleanupWorkDir(downloadId)
+                        return@withContext Result.success()
+                    }
 
-                val contentLength = body.contentLength().takeIf { it > 0L } ?: 0L
-                val resumeOffset = if (isResumed) partFile.length() else 0L
-                val totalBytes = when {
-                    isResumed && contentLength > 0L -> resumeOffset + contentLength
-                    contentLength > 0L -> contentLength
-                    else -> entity.totalBytes
-                }
-
-                var downloaded = resumeOffset
-                var lastTickTime = System.currentTimeMillis()
-                var bytesSinceTick = 0L
-                var currentSpeed: Long
-
-                FileOutputStream(partFile, isResumed).use { fos ->
-                    body.byteStream().use { input ->
-                        val buffer = ByteArray(32 * 1024)
-                        while (true) {
-                            if (isStopped) {
-                                val latest = dao.getById(downloadId)
-                                if (latest?.status == DownloadStatus.CANCELLED) {
-                                    partFile.delete()
-                                }
-                                return@withContext Result.success()
-                            }
-
-                            val read = input.read(buffer)
-                            if (read == -1) break
-
-                            fos.write(buffer, 0, read)
-                            downloaded += read
-                            bytesSinceTick += read
-
-                            val now = System.currentTimeMillis()
-                            val elapsed = now - lastTickTime
-                            if (elapsed >= 300L) {
-                                currentSpeed = (bytesSinceTick * 1000L) / elapsed.coerceAtLeast(1L)
-                                val effectiveTotal = maxOf(totalBytes, downloaded)
-                                dao.updateProgress(
-                                    id = downloadId,
-                                    downloaded = downloaded,
-                                    total = effectiveTotal,
-                                    speed = currentSpeed,
-                                    status = DownloadStatus.DOWNLOADING
-                                )
-                                val pct = if (effectiveTotal > 0L) ((downloaded * 100) / effectiveTotal).toInt() else 0
-                                setForegroundSafe(createForegroundInfo(entity.title, pct, entity.id.hashCode()))
-                                lastTickTime = now
-                                bytesSinceTick = 0L
-                            }
-                        }
-                        fos.flush()
+                    if (engineResult.isTransient && runAttemptCount < MAX_TRANSIENT_RETRIES) {
+                        dao.updateStatus(
+                            downloadId,
+                            DownloadStatus.QUEUED,
+                            "Menunggu coba ulang otomatis (${runAttemptCount + 1}/$MAX_TRANSIENT_RETRIES): ${engineResult.message}"
+                        )
+                        Result.retry()
+                    } else {
+                        cleanupWorkDir(downloadId)
+                        dao.updateStatus(
+                            downloadId,
+                            DownloadStatus.FAILED,
+                            "${engineResult.errorCode.title}: ${engineResult.message}"
+                        )
+                        Result.failure()
                     }
                 }
-
-                val finalSize = partFile.length()
-                val storageConfig = container.settingsRepository.storageConfig.first()
-                val savedLocation = persistCompletedFile(
-                    partFile = partFile,
-                    entity = entity,
-                    safTreeUriString = storageConfig.safTreeUri
-                )
-                partFile.delete()
-
-                dao.markCompleted(
-                    id = downloadId,
-                    finalSize = finalSize,
-                    localUri = savedLocation.first.toString(),
-                    displayPath = savedLocation.second
-                )
-                showCompletedNotification(entity.title, entity.id.hashCode())
-                return@withContext Result.success()
             }
         } catch (ce: CancellationException) {
+            engineRegistry.cancel(downloadId)
+            val latest = runCatching { dao.getById(downloadId) }.getOrNull()
+            if (latest?.status == DownloadStatus.CANCELLED) {
+                cleanupWorkDir(downloadId)
+            }
             throw ce
         } catch (e: Exception) {
-            val current = dao.getById(downloadId)
-            if (current?.status != DownloadStatus.PAUSED && current?.status != DownloadStatus.CANCELLED) {
+            engineRegistry.cancel(downloadId)
+            val latest = dao.getById(downloadId)
+            if (latest?.status != DownloadStatus.PAUSED && latest?.status != DownloadStatus.CANCELLED) {
+                cleanupWorkDir(downloadId)
                 dao.updateStatus(
                     downloadId,
                     DownloadStatus.FAILED,
-                    e.localizedMessage ?: "Kesalahan jaringan saat mengunduh"
+                    e.localizedMessage ?: "Kesalahan tidak terduga saat mengunduh"
                 )
             }
-            return@withContext Result.failure()
+            Result.failure()
+        } finally {
+            if (isStopped) {
+                engineRegistry.cancel(downloadId)
+            }
         }
     }
 
-    private fun executeDownloadRequest(
-        client: okhttp3.OkHttpClient,
-        entity: DownloadEntity,
-        resumeFromBytes: Long
-    ): Response {
-        val origin = runCatching {
-            val uri = URI(entity.sourceUrl)
-            "${uri.scheme}://${uri.host}"
-        }.getOrNull()
-
-        val cookieHeader = runCatching {
-            CookieManager.getInstance().getCookie(entity.streamUrl)
-                ?: CookieManager.getInstance().getCookie(entity.sourceUrl)
-        }.getOrNull()
-
-        val builder = Request.Builder()
-            .url(entity.streamUrl)
-            .header("User-Agent", CHROME_UA)
-            .header("Accept", "*/*")
-            .header("Referer", entity.sourceUrl)
-
-        if (!origin.isNullOrBlank()) {
-            builder.header("Origin", origin)
+    private fun cleanupWorkDir(downloadId: String) {
+        runCatching {
+            File(applicationContext.cacheDir, "work_$downloadId").deleteRecursively()
         }
-        if (!cookieHeader.isNullOrBlank()) {
-            builder.header("Cookie", cookieHeader)
-        }
-        if (resumeFromBytes > 0L) {
-            builder.header("Range", "bytes=$resumeFromBytes-")
-        }
-
-        return client.newCall(builder.build()).execute()
     }
 
     private fun persistCompletedFile(
@@ -272,7 +218,7 @@ class MediaDownloadWorker(
                 return it
             }
 
-            // Secondary MediaStore fallback to Downloads/Snaphub for uncommon MIME types
+            // Secondary MediaStore fallback to Downloads/Snaphub for uncommon MIME types (e.g. MKV/WebM)
             writeToMediaStore(
                 MediaStore.Downloads.EXTERNAL_CONTENT_URI,
                 "${Environment.DIRECTORY_DOWNLOADS}/Snaphub",
@@ -332,11 +278,21 @@ class MediaDownloadWorker(
         runCatching { setForeground(info) }
     }
 
-    private fun createForegroundInfo(title: String, progress: Int, notifId: Int): ForegroundInfo {
+    private fun createForegroundInfo(
+        title: String,
+        progress: Int,
+        notifId: Int,
+        speedBytesPerSec: Long = 0L
+    ): ForegroundInfo {
+        val statusText = when {
+            progress > 0 && speedBytesPerSec > 0L -> "$progress% • ${FormatUtils.formatSpeed(speedBytesPerSec)}"
+            progress > 0 -> "$progress% selesai"
+            else -> "Menghubungkan & memproses…"
+        }
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("Mengunduh: $title")
-            .setContentText(if (progress > 0) "$progress% selesai" else "Menghubungkan…")
+            .setContentText(statusText)
             .setProgress(100, progress, progress <= 0)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
