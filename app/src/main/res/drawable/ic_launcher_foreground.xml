@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- GitHub-style Octocat / Cat Silhouette in solid black -->
+    <path
+        android:fillColor="#000000"
+        android:pathData="M44,37 Q54,35 64,37 C67,33 71,30 74,30 C76,35 76,40 75,44 C79,48 80,55 78,61 C76,66 71,69 65,70 C66,74 67,78 66,81 C61,82 47,82 42,81 C41,78 42,74 43,70 C37,69 32,66 30,61 C28,55 29,48 33,44 C32,40 32,35 34,30 C37,30 41,33 44,37 Z" />
+
+    <!-- Signature Octocat curved tail / arm accent -->
+    <path
+        android:fillColor="#000000"
+        android:pathData="M43,75.5 C37.5,75.5 35.5,71.5 32.5,71.5 C30.5,71.5 29.5,73.2 31.2,74.5 C33.5,76.2 36.2,79 43,79 Z" />
+
+    <!-- Smaller Centered White Play Button with smooth rounded corners -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M50.0,50.3 C50.0,48.9 51.5,48.1 52.7,48.8 L59.5,52.8 C60.7,53.5 60.7,55.3 59.5,56.0 L52.7,60.0 C51.5,60.7 50.0,59.9 50.0,58.5 Z" />
+</vector>

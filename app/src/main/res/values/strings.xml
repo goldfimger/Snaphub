@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">Snaphub</string>
+    <string name="splash_tagline">Simpan Video, Gambar &amp; Audio</string>
+    <string name="nav_browser">Browser</string>
+    <string name="nav_media">Media</string>
+    <string name="nav_setting">Setting</string>
+    <string name="share_receiver_title">Unduh dengan Snaphub</string>
+    <string name="share_parsing_url">Menganalisis tautan media…</string>
+    <string name="browser_url_hint">Masukkan URL atau cari…</string>
+    <string name="browser_scan_fab">Pindai Media</string>
+    <string name="media_tab_downloading">Sedang Diunduh</string>
+    <string name="media_tab_completed">Selesai</string>
+    <string name="settings_storage_location">Lokasi Penyimpanan</string>
+    <string name="settings_change_folder">Ubah Folder</string>
+    <string name="settings_reset_folder">Reset Default</string>
+    <string name="settings_permissions">Manajemen Izin</string>
+    <string name="settings_cache">Manajemen Cache</string>
+    <string name="settings_clear_cache">Hapus Cache</string>
+    <string name="settings_device_storage">Informasi Storage</string>
+    <string name="settings_about">Tentang Aplikasi</string>
+    <string name="settings_developer_name">Goldfimger</string>
+    <string name="settings_donate">Donate</string>
+    <string name="download_channel_name">Unduhan Snaphub</string>
+    <string name="download_channel_description">Progres dan status unduhan media latar belakang</string>
+</resources>

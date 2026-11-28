@@ -1,0 +1,6 @@
+{
+  "name": "Snaphub",
+  "description": "Material You social media video, image, and audio downloader with built-in browser, share pop-up, and download manager.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
