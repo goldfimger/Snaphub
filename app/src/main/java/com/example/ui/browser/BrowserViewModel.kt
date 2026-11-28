@@ -5,17 +5,23 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.download.DownloadCoordinator
 import com.example.data.extractor.MediaExtractorRepository
+import com.example.data.local.BrowserHistoryEntity
+import com.example.data.local.BrowserHistoryRepository
 import com.example.domain.model.DetectedDomMedia
 import com.example.domain.model.ExtractedMediaInfo
 import com.example.domain.model.ExtractionResult
 import com.example.domain.model.MediaQualityOption
 import com.example.domain.model.MediaType
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONArray
+import java.net.URI
 
 data class QuickBookmark(
     val label: String,
@@ -32,12 +38,15 @@ data class BrowserUiState(
     val canGoForward: Boolean = false,
     val detectedDomMedia: List<DetectedDomMedia> = emptyList(),
     val showQualitySheet: Boolean = false,
+    val showHistorySheet: Boolean = false,
+    val historySearchQuery: String = "",
     val extractionResult: ExtractionResult = ExtractionResult.Idle,
     val webViewInstanceKey: Int = 0,
     val rendererRecoveredMessage: String? = null,
     val bookmarks: List<QuickBookmark> = listOf(
         QuickBookmark("Wikimedia", "https://commons.wikimedia.org/wiki/Category:Featured_videos"),
         QuickBookmark("YouTube", "https://m.youtube.com"),
+        QuickBookmark("Shorts", "https://m.youtube.com/shorts"),
         QuickBookmark("Instagram", "https://www.instagram.com"),
         QuickBookmark("TikTok", "https://www.tiktok.com"),
         QuickBookmark("X / Twitter", "https://x.com")
@@ -46,11 +55,23 @@ data class BrowserUiState(
 
 class BrowserViewModel(
     private val extractorRepository: MediaExtractorRepository,
-    private val downloadCoordinator: DownloadCoordinator
+    private val downloadCoordinator: DownloadCoordinator,
+    private val historyRepository: BrowserHistoryRepository? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(BrowserUiState())
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
+
+    val historyItems: StateFlow<List<BrowserHistoryEntity>> =
+        (historyRepository?.history ?: flowOf(emptyList()))
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5000),
+                initialValue = emptyList()
+            )
+
+    private var lastRecordedUrl: String? = null
+    private var lastRecordedAt: Long = 0L
 
     fun onAddressInputChanged(value: String) {
         _uiState.update { it.copy(addressInput = value) }
@@ -67,12 +88,13 @@ class BrowserViewModel(
 
     fun onPageStarted(url: String) {
         val displayUrl = if (url == START_PAGE_URL) "" else url
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            val urlChanged = state.currentUrl != url
+            state.copy(
                 currentUrl = url,
                 addressInput = displayUrl,
                 isPageLoading = url != START_PAGE_URL,
-                detectedDomMedia = emptyList()
+                detectedDomMedia = if (urlChanged) emptyList() else state.detectedDomMedia
             )
         }
     }
@@ -90,16 +112,80 @@ class BrowserViewModel(
 
     fun onPageFinished(url: String, title: String?, canBack: Boolean, canForward: Boolean) {
         val displayUrl = if (url == START_PAGE_URL) "" else url
+        val resolvedTitle = title?.takeIf { t -> t.isNotBlank() && t != "about:blank" }
         _uiState.update {
             it.copy(
                 currentUrl = url,
                 addressInput = displayUrl,
-                pageTitle = title?.takeIf { t -> t.isNotBlank() } ?: it.pageTitle,
+                pageTitle = resolvedTitle ?: it.pageTitle,
                 isPageLoading = false,
                 pageProgress = 100,
                 canGoBack = canBack,
                 canGoForward = canForward
             )
+        }
+        recordHistoryIfEligible(url = url, title = resolvedTitle)
+    }
+
+    fun onSpaUrlChanged(url: String, title: String?, canBack: Boolean, canForward: Boolean) {
+        val displayUrl = if (url == START_PAGE_URL) "" else url
+        val resolvedTitle = title?.takeIf { t -> t.isNotBlank() && t != "about:blank" }
+        _uiState.update { state ->
+            val urlChanged = state.currentUrl != url
+            state.copy(
+                currentUrl = url,
+                addressInput = displayUrl,
+                pageTitle = resolvedTitle ?: state.pageTitle,
+                canGoBack = canBack,
+                canGoForward = canForward,
+                detectedDomMedia = if (urlChanged) emptyList() else state.detectedDomMedia
+            )
+        }
+        recordHistoryIfEligible(url = url, title = resolvedTitle)
+    }
+
+    private fun recordHistoryIfEligible(url: String, title: String?) {
+        val repo = historyRepository ?: return
+        if (url == START_PAGE_URL || !url.startsWith("http")) return
+        val now = System.currentTimeMillis()
+        if (url == lastRecordedUrl && now - lastRecordedAt < 3500L) return
+
+        lastRecordedUrl = url
+        lastRecordedAt = now
+
+        val domain = runCatching {
+            URI(url).host?.removePrefix("www.").orEmpty()
+        }.getOrDefault("").ifBlank { "Web" }
+        val finalTitle = title?.takeIf { it.isNotBlank() } ?: domain
+
+        viewModelScope.launch {
+            repo.recordVisit(url = url, title = finalTitle, domain = domain)
+        }
+    }
+
+    fun openHistorySheet() {
+        _uiState.update { it.copy(showHistorySheet = true, historySearchQuery = "") }
+    }
+
+    fun dismissHistorySheet() {
+        _uiState.update { it.copy(showHistorySheet = false) }
+    }
+
+    fun onHistorySearchChanged(query: String) {
+        _uiState.update { it.copy(historySearchQuery = query) }
+    }
+
+    fun deleteHistoryItem(id: Long) {
+        val repo = historyRepository ?: return
+        viewModelScope.launch {
+            repo.deleteById(id)
+        }
+    }
+
+    fun clearAllHistory() {
+        val repo = historyRepository ?: return
+        viewModelScope.launch {
+            repo.clearAll()
         }
     }
 
@@ -126,40 +212,28 @@ class BrowserViewModel(
     }
 
     fun onNetworkMediaSniffed(resourceUrl: String) {
-        val lower = resourceUrl.substringBefore("?").lowercase()
-        val mediaType = when {
-            lower.endsWith(".mp4") || lower.endsWith(".webm") || lower.endsWith(".mov") ||
-                "videoplayback" in resourceUrl.lowercase() -> MediaType.VIDEO
-            lower.endsWith(".mp3") || lower.endsWith(".m4a") || lower.endsWith(".ogg") ||
-                lower.endsWith(".wav") -> MediaType.AUDIO
-            lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
-                lower.endsWith(".webp") -> MediaType.IMAGE
-            else -> return
-        }
-        val mime = when (mediaType) {
-            MediaType.VIDEO -> if (lower.endsWith(".webm")) "video/webm" else "video/mp4"
-            MediaType.AUDIO -> if (lower.endsWith(".m4a")) "audio/mp4" else "audio/mpeg"
-            MediaType.IMAGE -> if (lower.endsWith(".png")) "image/png" else "image/jpeg"
-        }
-        val item = DetectedDomMedia(
-            url = resourceUrl,
-            mediaType = mediaType,
-            mimeType = mime,
-            label = "Stream ${mediaType.displayLabel} (Live)"
-        )
+        val item = sniffNetworkMediaUrl(resourceUrl) ?: return
         _uiState.update { state ->
-            if (state.detectedDomMedia.any { it.url == resourceUrl }) {
+            if (state.detectedDomMedia.any { it.url == item.url }) {
                 state
             } else {
-                state.copy(detectedDomMedia = (listOf(item) + state.detectedDomMedia).take(30))
+                val updated = if (item.mediaType == MediaType.VIDEO) {
+                    listOf(item) + state.detectedDomMedia
+                } else {
+                    state.detectedDomMedia + item
+                }
+                state.copy(detectedDomMedia = updated.take(30))
             }
         }
     }
 
-    fun scanAndOpenSheet(overrideUrl: String? = null) {
+    fun scanAndOpenSheet(
+        overrideUrl: String? = null,
+        useLiveDomHints: Boolean = true
+    ) {
         val targetUrl = overrideUrl ?: _uiState.value.currentUrl
-        val domHints = if (overrideUrl == null) _uiState.value.detectedDomMedia else emptyList()
-        val titleHint = if (overrideUrl == null) _uiState.value.pageTitle else null
+        val domHints = if (useLiveDomHints) _uiState.value.detectedDomMedia else emptyList()
+        val titleHint = if (useLiveDomHints) _uiState.value.pageTitle else null
 
         _uiState.update {
             it.copy(
@@ -247,6 +321,7 @@ class BrowserViewModel(
                 <div class="grid">
                   <a href="https://commons.wikimedia.org/wiki/Category:Featured_videos">Wikimedia</a>
                   <a href="https://m.youtube.com">YouTube</a>
+                  <a href="https://m.youtube.com/shorts">Shorts</a>
                   <a href="https://www.instagram.com">Instagram</a>
                   <a href="https://www.tiktok.com">TikTok</a>
                   <a href="https://x.com">X / Twitter</a>
@@ -297,13 +372,60 @@ class BrowserViewModel(
             })();
         """
 
+        fun sniffNetworkMediaUrl(resourceUrl: String): DetectedDomMedia? {
+            val lowerFull = resourceUrl.lowercase()
+            val lowerPath = resourceUrl.substringBefore("?").lowercase()
+            val mediaType = when {
+                "googlevideo.com/videoplayback" in lowerFull -> {
+                    if ("mime=audio" in lowerFull || "mime%3daudio" in lowerFull) MediaType.AUDIO else MediaType.VIDEO
+                }
+                "video.twimg.com/" in lowerFull && (".mp4" in lowerPath || ".m3u8" in lowerPath) -> MediaType.VIDEO
+                ("cdninstagram.com" in lowerFull || "fbcdn.net" in lowerFull || "tiktokcdn.com" in lowerFull) &&
+                    (".mp4" in lowerFull || "mime_type=video" in lowerFull) -> MediaType.VIDEO
+                lowerPath.endsWith(".mp4") || lowerPath.endsWith(".webm") || lowerPath.endsWith(".mov") -> MediaType.VIDEO
+                lowerPath.endsWith(".mp3") || lowerPath.endsWith(".m4a") || lowerPath.endsWith(".ogg") ||
+                    lowerPath.endsWith(".wav") -> MediaType.AUDIO
+                lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg") || lowerPath.endsWith(".png") ||
+                    lowerPath.endsWith(".webp") -> MediaType.IMAGE
+                else -> return null
+            }
+
+            // Strip range/rbuf query params on googlevideo chunk URLs so the full stream downloads
+            val cleanedUrl = if ("googlevideo.com/videoplayback" in lowerFull) {
+                resourceUrl
+                    .replace(Regex("[?&]range=[^&]*"), "")
+                    .replace(Regex("[?&]rn=[^&]*"), "")
+                    .replace(Regex("[?&]rbuf=[^&]*"), "")
+                    .replace("videoplayback&", "videoplayback?")
+            } else {
+                resourceUrl
+            }
+
+            val mime = when (mediaType) {
+                MediaType.VIDEO -> if (lowerPath.endsWith(".webm")) "video/webm" else "video/mp4"
+                MediaType.AUDIO -> if (lowerPath.endsWith(".m4a") || "mime=audio" in lowerFull) "audio/mp4" else "audio/mpeg"
+                MediaType.IMAGE -> if (lowerPath.endsWith(".png")) "image/png" else "image/jpeg"
+            }
+            return DetectedDomMedia(
+                url = cleanedUrl,
+                mediaType = mediaType,
+                mimeType = mime,
+                label = if ("googlevideo.com" in lowerFull) {
+                    "YouTube ${mediaType.displayLabel} Stream"
+                } else {
+                    "Stream ${mediaType.displayLabel} (Live)"
+                }
+            )
+        }
+
         fun factory(
             extractorRepository: MediaExtractorRepository,
-            downloadCoordinator: DownloadCoordinator
+            downloadCoordinator: DownloadCoordinator,
+            historyRepository: BrowserHistoryRepository? = null
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return BrowserViewModel(extractorRepository, downloadCoordinator) as T
+                return BrowserViewModel(extractorRepository, downloadCoordinator, historyRepository) as T
             }
         }
     }

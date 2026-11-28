@@ -4,6 +4,7 @@ import android.app.Application
 import com.example.data.download.DownloadCoordinator
 import com.example.data.extractor.DefaultMediaExtractorRepository
 import com.example.data.extractor.MediaExtractorRepository
+import com.example.data.local.BrowserHistoryRepository
 import com.example.data.local.SnaphubDatabase
 import com.example.data.preferences.SettingsRepository
 import okhttp3.OkHttpClient
@@ -27,8 +28,25 @@ class AppContainer(application: Application) {
         SettingsRepository(application)
     }
 
+    val browserHistoryRepository: BrowserHistoryRepository by lazy {
+        BrowserHistoryRepository(database.browserHistoryDao())
+    }
+
     val mediaExtractorRepository: MediaExtractorRepository by lazy {
-        DefaultMediaExtractorRepository(okHttpClient = okHttpClient)
+        DefaultMediaExtractorRepository(
+            okHttpClient = okHttpClient,
+            plugins = listOf(
+                com.example.data.extractor.YouTubeExtractorPlugin(okHttpClient),
+                com.example.data.extractor.TikTokExtractorPlugin(okHttpClient),
+                com.example.data.extractor.TwitterXExtractorPlugin(okHttpClient),
+                com.example.data.extractor.InstagramExtractorPlugin(okHttpClient),
+                com.example.data.extractor.FacebookExtractorPlugin(okHttpClient),
+                com.example.data.extractor.PinterestExtractorPlugin(okHttpClient),
+                com.example.data.extractor.DailymotionExtractorPlugin(okHttpClient),
+                com.example.data.extractor.RedditExtractorPlugin(okHttpClient),
+                com.example.data.extractor.VimeoExtractorPlugin(okHttpClient)
+            )
+        )
     }
 
     val downloadCoordinator: DownloadCoordinator by lazy {

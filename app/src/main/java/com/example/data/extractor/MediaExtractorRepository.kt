@@ -104,11 +104,53 @@ class DefaultMediaExtractorRepository(
         val normalizedUrl = normalizeUrl(url)
             ?: return@withContext ExtractionResult.Error(url, "URL tidak valid. Pastikan dimulai dengan http:// atau https://")
 
-        // 1. Check modular external extractor plugins first
+        // 1. Check modular external extractor plugins first (and merge any live WebView DOM/network hints)
         for (plugin in plugins) {
             if (plugin.supports(normalizedUrl)) {
-                runCatching { plugin.extract(normalizedUrl) }.getOrNull()?.let { result ->
-                    return@withContext ExtractionResult.Success(result)
+                val pluginResult = runCatching { plugin.extract(normalizedUrl) }.getOrNull()
+                if (pluginResult != null) {
+                    if (domHints.isEmpty()) {
+                        return@withContext ExtractionResult.Success(pluginResult)
+                    }
+                    val existingUrls = pluginResult.options.map { it.streamUrl }.toHashSet()
+                    val extraDomOptions = domHints.mapIndexedNotNull { idx, hint ->
+                        val cleanUrl = if (hint.url.startsWith("data:")) hint.url
+                        else resolveRelativeUrl(normalizedUrl, hint.url) ?: return@mapIndexedNotNull null
+                        if (!existingUrls.add(cleanUrl)) return@mapIndexedNotNull null
+                        val ext = guessExtension(cleanUrl, hint.mimeType, hint.mediaType)
+                        MediaQualityOption(
+                            id = "dom_merge_${idx}_${UUID.randomUUID().toString().take(6)}",
+                            label = hint.label.ifBlank { "${hint.mediaType.displayLabel} Live Stream" },
+                            qualityTag = when (hint.mediaType) {
+                                MediaType.VIDEO -> "Live HD"
+                                MediaType.IMAGE -> "HD"
+                                MediaType.AUDIO -> "Audio"
+                            },
+                            formatExtension = ext,
+                            mimeType = hint.mimeType,
+                            estimatedSizeBytes = defaultEstimatedSize(hint.mediaType, idx),
+                            streamUrl = cleanUrl,
+                            mediaType = hint.mediaType,
+                            hasAudio = true,
+                            isDirectStream = true
+                        )
+                    }
+                    val mergedOptions = (pluginResult.options + extraDomOptions).sortedBy {
+                        when (it.mediaType) {
+                            MediaType.VIDEO -> 0
+                            MediaType.AUDIO -> 1
+                            MediaType.IMAGE -> 2
+                        }
+                    }
+                    val hasVideoOrAudio = mergedOptions.any {
+                        it.mediaType == MediaType.VIDEO || it.mediaType == MediaType.AUDIO
+                    }
+                    return@withContext ExtractionResult.Success(
+                        pluginResult.copy(
+                            options = mergedOptions,
+                            extractionNote = if (hasVideoOrAudio) null else pluginResult.extractionNote
+                        )
+                    )
                 }
             }
         }

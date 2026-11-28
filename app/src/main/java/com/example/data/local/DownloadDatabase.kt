@@ -116,14 +116,82 @@ interface DownloadDao {
     suspend fun deleteById(id: String)
 }
 
-@Database(entities = [DownloadEntity::class], version = 1, exportSchema = false)
+@Entity(tableName = "browser_history")
+data class BrowserHistoryEntity(
+    @androidx.room.PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val url: String,
+    val title: String,
+    val domain: String,
+    val visitedAt: Long = System.currentTimeMillis()
+)
+
+@Dao
+interface BrowserHistoryDao {
+    @Query("SELECT * FROM browser_history ORDER BY visitedAt DESC LIMIT 200")
+    fun observeHistory(): Flow<List<BrowserHistoryEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entry: BrowserHistoryEntity)
+
+    @Query("DELETE FROM browser_history WHERE url = :url")
+    suspend fun deleteByUrl(url: String)
+
+    @Query("DELETE FROM browser_history WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM browser_history")
+    suspend fun clearAll()
+}
+
+class BrowserHistoryRepository(private val dao: BrowserHistoryDao) {
+    val history: Flow<List<BrowserHistoryEntity>> = dao.observeHistory()
+
+    suspend fun recordVisit(url: String, title: String, domain: String) {
+        dao.deleteByUrl(url)
+        dao.insert(
+            BrowserHistoryEntity(
+                url = url,
+                title = title,
+                domain = domain,
+                visitedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun deleteById(id: Long) = dao.deleteById(id)
+
+    suspend fun clearAll() = dao.clearAll()
+}
+
+@Database(
+    entities = [DownloadEntity::class, BrowserHistoryEntity::class],
+    version = 2,
+    exportSchema = false
+)
 @TypeConverters(SnaphubTypeConverters::class)
 abstract class SnaphubDatabase : RoomDatabase() {
     abstract fun downloadDao(): DownloadDao
+    abstract fun browserHistoryDao(): BrowserHistoryDao
 
     companion object {
         @Volatile
         private var INSTANCE: SnaphubDatabase? = null
+
+        private val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `browser_history` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `url` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `domain` TEXT NOT NULL,
+                        `visitedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
 
         fun getInstance(context: Context): SnaphubDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -131,7 +199,10 @@ abstract class SnaphubDatabase : RoomDatabase() {
                     context.applicationContext,
                     SnaphubDatabase::class.java,
                     "snaphub_downloads.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }
