@@ -13,11 +13,13 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.youtubedl_android.mapper.VideoFormat
 import com.yausername.youtubedl_android.mapper.VideoInfo
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -78,8 +80,14 @@ sealed interface YtDlpMetadataResult {
 class YtDlpEngineManager {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val initStarted = AtomicBoolean(false)
-    private val initSignal = CompletableDeferred<Boolean>()
+    private val warmupScheduled = AtomicBoolean(false)
+    private val initMutex = Mutex()
+    @Volatile
+    private var initializedOnce = false
+
+    @Volatile
+    private var initSucceeded = false
+
     private val activeProcesses = ConcurrentHashMap<String, String>()
 
     @Volatile
@@ -87,12 +95,26 @@ class YtDlpEngineManager {
         private set
 
     val isReady: Boolean
-        get() = initSignal.isCompleted && runCatching { initSignal.getCompleted() }.getOrDefault(false)
+        get() = initSucceeded
 
+    /**
+     * Schedules a single background warm-up after the initial UI + WebView frame settles
+     * so decompressing native Python/FFmpeg archives does not trigger WebView OOM on startup.
+     */
     fun initAsync(context: Context) {
-        if (!initStarted.compareAndSet(false, true)) return
+        if (!warmupScheduled.compareAndSet(false, true)) return
         val appContext = context.applicationContext
         scope.launch {
+            delay(4_500L)
+            ensureInitialized(appContext)
+        }
+    }
+
+    suspend fun ensureInitialized(context: Context): Boolean = withContext(Dispatchers.IO) {
+        if (initializedOnce) return@withContext initSucceeded
+        val appContext = context.applicationContext
+        initMutex.withLock {
+            if (initializedOnce) return@withLock initSucceeded
             val ok = runCatching {
                 YoutubeDL.getInstance().init(appContext)
                 FFmpeg.getInstance().init(appContext)
@@ -101,13 +123,10 @@ class YtDlpEngineManager {
                 lastInitError = err.localizedMessage ?: err.javaClass.simpleName
                 Log.e(TAG, "Failed to initialize yt-dlp / FFmpeg", err)
             }.getOrDefault(false)
-            initSignal.complete(ok)
+            initSucceeded = ok
+            initializedOnce = true
+            ok
         }
-    }
-
-    suspend fun ensureInitialized(context: Context): Boolean {
-        initAsync(context)
-        return initSignal.await()
     }
 
     suspend fun extractMetadata(

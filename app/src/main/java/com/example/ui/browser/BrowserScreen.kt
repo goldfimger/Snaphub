@@ -260,7 +260,7 @@ fun BrowserScreen(
                     factory = { context ->
                         WebView(context).apply {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
+                                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                             }
                             settings.apply {
                                 javaScriptEnabled = true
@@ -274,6 +274,9 @@ fun BrowserScreen(
                                 setSupportZoom(true)
                                 builtInZoomControls = true
                                 displayZoomControls = false
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                    safeBrowsingEnabled = false
+                                }
                             }
                             setDownloadListener { downloadUrl, _, _, _, _ ->
                                 if (!downloadUrl.isNullOrBlank()) {
@@ -374,10 +377,12 @@ fun BrowserScreen(
                         webViewRef = webView
                     },
                     onRelease = { webView ->
-                        webView.stopLoading()
-                        webView.onPause()
-                        webView.removeAllViews()
-                        webView.destroy()
+                        runCatching {
+                            webView.stopLoading()
+                            webView.onPause()
+                            webView.removeAllViews()
+                            webView.destroy()
+                        }
                         if (webViewRef == webView) {
                             webViewRef = null
                         }

@@ -43,6 +43,7 @@ data class BrowserUiState(
     val historySearchQuery: String = "",
     val extractionResult: ExtractionResult = ExtractionResult.Idle,
     val webViewInstanceKey: Int = 0,
+    val consecutiveCrashCount: Int = 0,
     val rendererRecoveredMessage: String? = null,
     val bookmarks: List<QuickBookmark> = listOf(
         QuickBookmark("Wikimedia", "https://commons.wikimedia.org/wiki/Category:Featured_videos"),
@@ -121,6 +122,7 @@ class BrowserViewModel(
                 pageTitle = resolvedTitle ?: it.pageTitle,
                 isPageLoading = false,
                 pageProgress = 100,
+                consecutiveCrashCount = 0,
                 canGoBack = canBack,
                 canGoForward = canForward
             )
@@ -191,9 +193,14 @@ class BrowserViewModel(
     }
 
     fun onRenderProcessCrashRecovered() {
-        _uiState.update {
-            it.copy(
-                webViewInstanceKey = it.webViewInstanceKey + 1,
+        _uiState.update { state ->
+            val nextCrashes = state.consecutiveCrashCount + 1
+            val resetToHome = nextCrashes >= 2 && state.currentUrl != START_PAGE_URL
+            state.copy(
+                webViewInstanceKey = state.webViewInstanceKey + 1,
+                currentUrl = if (resetToHome) START_PAGE_URL else state.currentUrl,
+                addressInput = if (resetToHome) "" else state.addressInput,
+                consecutiveCrashCount = if (resetToHome) 0 else nextCrashes,
                 isPageLoading = false,
                 rendererRecoveredMessage = "Renderer WebView dipulihkan otomatis"
             )
